@@ -1,0 +1,210 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.9.4] — 2026-12-08
+
+### Changed
+
+- Factory defaults now match the tuned profile used for capture-card work:
+  Impact 20 font, sensitivity `0.0005`, 1 s update interval, 1800×150
+  framerate graph, 900×150 frametime graph 180 px above the bottom edge,
+  100 ms frametime axis, text background 0%, framerate graph background 20%,
+  offset X 10, and the changed/counters lines hidden. New filter instances
+  start with this layout; existing instances keep their saved settings.
+
+## [0.9.3] — 2026-12-08
+
+### Added
+
+- Per-graph history length. The framerate graph gets its own selector with
+  30 / 60 / 90 / 120 / 240 frames; the frametime graph keeps the 30–600 frame
+  slider.
+
+### Changed
+
+- The former "Graph history (shared)" section is gone. Its slider moved into
+  the frametime graph section, where it now applies, since the framerate graph
+  has an independent length.
+
+## [0.9.2] — 2026-12-08
+
+### Added
+
+- Vertical second gridlines on the framerate graph, selectable as off /
+  every 30 frames / every 60 frames. Lines are anchored to the newest sample,
+  so each line marks one second of history at that frame rate.
+
+## [0.9.1] — 2026-12-08
+
+### Changed
+
+- Filter properties reorganized into collapsible sections: Detection,
+  Text overlay, Framerate (FPS) graph, Frametime graph, Graph history,
+  Tearing. Property keys are unchanged, so existing settings persist.
+
+## [0.9.0] — 2026-12-07
+
+### Added
+
+- Independent width and height per graph (`fps_graph_w/h`, `ft_graph_w/h`).
+- Per-surface background opacity sliders for the text panel, the framerate
+  graph and the frametime graph (0–100%).
+
+### Changed
+
+- Background color is now RGB-only; transparency is controlled exclusively by
+  the three opacity sliders.
+
+## [0.8.2] — 2026-12-07
+
+### Added
+
+- Show/hide toggles for each graph and for the window/changed/counters lines,
+  each with a descriptive label.
+
+### Fixed
+
+- Axis labels are clamped inside the graph bounds, so the maximum value (for
+  example `100.00`) is no longer clipped at the top edge.
+
+## [0.8.1] — 2026-12-07
+
+### Added
+
+- Graph width range extended to 100–3840 px and height to 40–2160 px.
+
+### Changed
+
+- Frametime graph uses three divisions with two-decimal millisecond labels
+  (for example 33.33 / 66.67 / 100.00).
+- Axis value labels moved into a left margin sized to the widest label, so the
+  topmost label is never cut off.
+
+## [0.8.0] — 2026-12-07
+
+### Added
+
+- The framerate and frametime graphs are independently placeable, each with
+  its own position and pixel offsets.
+- Fixed axis maximum per graph: 30/60/120/240 fps and 8–240 ms.
+- Labelled gridlines and a live current-value readout in the graph corner.
+- Separate GPU textures per surface (text, framerate graph, frametime graph).
+
+## [0.7.1] — 2026-12-07
+
+### Added
+
+- Graph captions, Y-axis value labels and a live current-value readout.
+
+## [0.7.0] — 2026-12-07
+
+### Added
+
+- Framerate and frametime line graphs with configurable history length, size
+  and colors.
+- Screen-tear detection based on a narrow band of changed rows.
+
+## [0.6.0] — 2026-12-07
+
+### Added
+
+- Live changed-pixel ratio (`chg %`) and windowed FPS next to the stable EMA,
+  for field diagnosis without reading the OBS log.
+
+## [0.5.4] — 2026-12-07
+
+### Changed
+
+- Detection defaults tuned for analog capture chains: `pixel_threshold = 1`,
+  `sensitivity = 0.05`, `sample_step = 3`. The capture card re-digitizes the
+  60 Hz carrier and adds A/D noise, so an "any change" rule reported 30 fps
+  content as 60. Settings migration `detect_v3`.
+
+## [0.5.3] — 2026-12-07
+
+### Fixed
+
+- Removed the trailing `obs_source_process_filter_end()` call, which re-blitted
+  the unmodified input texture over the overlay.
+
+## [0.5.2] — 2026-12-07
+
+### Fixed
+
+- Overlay rendering reverted to the proven unconditional
+  `begin_pass` / `set_texture` / `draw_sprite` path; guarding on the
+  `begin_pass` result silently suppressed the entire overlay.
+
+## [0.5.1] — 2026-12-07
+
+### Fixed
+
+- Settings migration via the `detect_v2` key, which is intentionally absent
+  from the defaults so the migration can actually trigger.
+
+### Changed
+
+- Detection threshold slider capped at 5%; higher values classified almost
+  everything as a duplicate.
+
+## [0.5.0] — 2026-12-07
+
+### Changed
+
+- Rendering through the OBS base effect, removing the `effect_setval_inline`
+  parameter spam.
+- Any-change detection with a versioned settings migration.
+
+## [0.4.0] — 2026-12-07
+
+### Added
+
+- Qt text overlay: font picker, text and background colors, nine anchor
+  positions and pixel offsets. Painted with QPainter into an RGBA image,
+  uploaded to a texture and composited in `video_render`.
+
+## [0.3.0] — 2026-12-07
+
+### Added
+
+- Detection settings (sensitivity, pixel threshold, sampling step, update
+  interval) with persistence.
+
+## [0.2.0] — 2026-12-07
+
+### Added
+
+- `frame-analyzer.hpp`: pure C++ frame-difference core with luma extraction for
+  NV12, I420, I422, I444, YUY2, UYVY, YVYU, BGRA, BGRX, RGBA and Y800, a
+  sampling grid, NEW/REPEATED classification, FPS, frame time and duplicate
+  counters.
+
+## [0.1.0] — 2026-12-07
+
+### Added
+
+- Initial plugin skeleton: native 64-bit OBS filter, id `fps_overlay`,
+  display name "FPS Overlay". Loads in OBS Studio 33.0.3.
+
+[0.9.3]: https://github.com/nrgeek00/fps-overlay/compare/v0.9.2...v0.9.3
+[0.9.2]: https://github.com/nrgeek00/fps-overlay/compare/v0.9.1...v0.9.2
+[0.9.1]: https://github.com/nrgeek00/fps-overlay/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/nrgeek00/fps-overlay/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/nrgeek00/fps-overlay/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.7.1...v0.8.0
+[0.7.1]: https://github.com/nrgeek00/fps-overlay/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.5.4...v0.6.0
+[0.5.4]: https://github.com/nrgeek00/fps-overlay/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/nrgeek00/fps-overlay/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/nrgeek00/fps-overlay/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/nrgeek00/fps-overlay/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/nrgeek00/fps-overlay/compare/v0.1.0...v0.2.0

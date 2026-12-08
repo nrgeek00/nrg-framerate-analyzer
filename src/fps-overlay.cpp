@@ -1,0 +1,1058 @@
+/* fps-overlay.cpp — OBS Studio 64-bit video filter plugin.
+ * M4: Qt-rendered FPS text overlay drawn in video_render via gs_texture.
+ * v0.5.0: base-effect rendering (no more NULL-param effect spam) and
+ * any-change detection (migration had a dead check: cfg_version lived in
+ * defaults, so it never triggered).
+ * v0.5.1: fixed migration via detect_v2 (absent from defaults); detection
+ * threshold slider capped at 5% so it can never brick the measurement.
+ * v0.5.2: overlay draw reverted to the proven 0.4.x path — unconditional
+ * begin_pass/set_texture/draw_sprite (guarding on the begin_pass result
+ * silently suppressed the whole overlay); one-shot render diagnostics.
+ * v0.5.3: removed the trailing obs_source_process_filter_end() call — it
+ * re-blits the unmodified input texture OVER the overlay. In 0.4.x that blit
+ * was broken (NULL effect param) and only accidentally left the text visible.
+ * v0.5.4: noise-floor tuning — the capture card re-digitizes every frame of
+ * the 60 Hz carrier (adding A/D noise), so "any change" counted 30 fps
+ * games as 60. Proven defaults for this chain (user-verified: 30 fps game
+ * reads 30, 60 fps reads 60): pixel_threshold 1, sensitivity 0.05.
+ * v0.6.0 (M5): overlay shows live changed-ratio (chg%) and window FPS next
+ * to the stable EMA — field diagnosis without reading the log.
+ * v0.7.0 (M6): FPS and frametime line graphs (configurable history length,
+ * size and colors) + screen-tear detection (narrow changed-row band).
+ * v0.7.1: graph captions, Y-axis value labels and live current-value corner.
+ * v0.8.0: the FPS graph and the frametime graph are independently placeable
+ * (own position + offset), each with a fixed axis max (FPS e.g. 60, frame
+ * time in ms) and grid divisions labeled with the axis values.
+ * v0.8.1: uncapped graph width/height (3840/2160); frametime graph in 3
+ * divisions with 2-decimal ms labels; axis labels in a dedicated left margin.
+ * v0.8.2: show/hide toggles for each graph and the win/chg/new-dup overlay
+ * lines; axis labels clamped so the max value is never clipped at the edge.
+ * v0.9.0: independent width/height per graph and per-surface background
+ * opacity sliders (text / fps graph / frametime graph); bg color is RGB-only.
+ * v0.9.1: properties grouped into collapsible sections (Detection, Text
+ * overlay, Framerate graph, Frametime graph, Graph history, Tearing).
+ * v0.9.2: vertical second gridlines on the framerate graph, every 30 or 60
+ * frames (selectable), anchored to the newest sample.
+ * v0.9.3: per-graph history length; framerate graph gets 30/60/90/120/240
+ * frames (combo in its own section), frametime keeps the 30..600 slider.
+ * v0.9.4: defaults updated to the tuned profile (Impact 20, sensitivity
+ * 0.0005, 1 s update, 1800x150 fps graph, 900x150 ft graph, ft offset 180,
+ * ft axis 100 ms, text bg 0%, fps bg 20%, offset X 10, chg/newdup hidden).
+ * All libobs + graphics symbols verified against OBS Studio 33.0.3 headers. */
+
+#include <obs-module.h>
+#include <graphics/graphics.h>
+#include <graphics/effect.h>
+
+#include <QImage>
+#include <QPainter>
+#include <QFont>
+#include <QFontMetrics>
+#include <QColor>
+#include <QPolygonF>
+
+#include <cstdint>
+#include <cmath>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <algorithm>
+#include <util/platform.h>
+
+#include "frame-analyzer.hpp"
+
+#define FPS_OVERLAY_VERSION "0.9.4"
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE("fps-overlay", "en-US")
+
+struct fps_overlay_filter {
+    obs_source_t *context = nullptr;
+
+    fsx::FrameAnalyzer analyzer;
+
+    /* analysis settings */
+    uint32_t sample_step = 3;
+    double sensitivity = 0.0005; /* fraction of sampled pixels changed */
+    uint32_t pixel_threshold = 1; /* luma delta counting as changed */
+    uint32_t update_interval = 1;
+    bool reliability_check = true;
+
+    /* graph / tear settings */
+    uint32_t history_len = 120;     /* frametime graph samples */
+    uint32_t fps_history_len = 120; /* framerate graph samples */
+    uint32_t fps_graph_w = 1800;
+    uint32_t fps_graph_h = 150;
+    uint32_t ft_graph_w = 900;
+    uint32_t ft_graph_h = 150;
+    uint32_t fps_graph_color = 0xFFFFD400; /* 0xAABBGGRR */
+    uint32_t ft_graph_color = 0xFF00B4FF;
+    int fps_pos = 6;
+    int fps_off_x = 8;
+    int fps_off_y = 8;
+    int ft_pos = 6;
+    int ft_off_x = 8;
+    int ft_off_y = 180;
+    double fps_axis_max = 60.0;
+    double ft_axis_max = 100.0;
+    int fps_vgrid_step = 60; /* vertical second lines: 0=off, 30 or 60 frames */
+    bool tear_detect = true;
+    double tear_threshold = 0.35;
+
+    /* display toggles */
+    bool show_fps_graph = true;
+    bool show_ft_graph = true;
+    bool show_win = true;
+    bool show_chg = false;
+    bool show_newdup = false;
+
+    /* overlay settings */
+    std::string font_face = "Impact";
+    int font_size = 20;
+    uint32_t font_flags = 0; /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
+    uint32_t text_color = 0xFFFFFFFF; /* 0xAABBGGRR */
+    uint32_t bg_color = 0xFF000000; /* RGB only; alpha comes from opacity */
+    int text_bg_opacity = 0; /* 0..100 */
+    int fps_bg_opacity = 20;
+    int ft_bg_opacity = 50;
+    int position = 0;
+    int offset_x = 10;
+    int offset_y = 8;
+
+    /* video-thread state */
+    uint64_t last_new_ts_ns = 0;
+    uint64_t new_total = 0;
+    uint64_t dup_total = 0;
+    uint64_t tear_total = 0;
+    uint64_t window_start_ns = 0;
+    uint64_t window_new = 0;
+    uint64_t window_dup = 0;
+    uint64_t window_tears = 0;
+    bool first_frame = true;
+    uint64_t first_ts_ns = 0;
+    double last_frametime_ms = 0.0;
+    double last_ft_hist = 0.0;
+    double ema_fps = 0.0;
+    std::vector<double> fps_hist;
+    std::vector<double> ft_hist;
+
+    /* metrics published to the graphics thread (guarded by mtx) */
+    mutable std::mutex mtx;
+    double pub_fps = 0.0;
+    double pub_frametime_ms = 0.0;
+    uint64_t pub_new_total = 0;
+    uint64_t pub_dup_total = 0;
+    uint64_t pub_tear_total = 0;
+    bool pub_measured = false;
+    double pub_chg = 0.0;
+    double pub_win_fps = 0.0;
+    std::vector<double> pub_fps_hist;
+    std::vector<double> pub_ft_hist;
+
+    /* graphics-thread state: one surface per drawable element */
+    struct surf_t {
+        gs_texture_t *tex = nullptr;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    surf_t surf_text;
+    surf_t surf_fps;
+    surf_t surf_ft;
+
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    uint64_t last_overlay_ns = 0;
+    gs_effect_t *draw_effect = nullptr;
+    gs_technique_t *draw_tech = nullptr;
+    gs_eparam_t *draw_image = nullptr;
+    bool render_diag_done = false;
+};
+
+static inline void split_color(uint32_t c, int *r, int *g, int *b, int *a)
+{
+    *a = (int)((c >> 24) & 0xFF);
+    *b = (int)((c >> 16) & 0xFF);
+    *g = (int)((c >> 8) & 0xFF);
+    *r = (int)(c & 0xFF);
+}
+
+static void fps_overlay_load_settings(fps_overlay_filter *f, obs_data_t *s)
+{
+    /* One-time migration of pre-0.5.1 settings. detect_v2 must NOT exist in
+     * get_defaults, otherwise defaults-merge would fake the marker and this
+     * would never run. Old extremes (sens>=5.0 == ">500% of samples changed")
+     * classify every frame as duplicate and show fps=0.00. */
+    if (obs_data_get_int(s, "detect_v2") != 1) {
+        blog(LOG_INFO,
+             "[fps-overlay] migrating settings to v2 (any-change detection)");
+        obs_data_set_double(s, "sensitivity", 0.05);
+        obs_data_set_int(s, "pixel_threshold", 1);
+        obs_data_set_int(s, "sample_step", 3);
+        obs_data_set_int(s, "detect_v2", 1);
+    }
+
+    /* v3: proven defaults for this capture chain (user-verified: a 30 fps
+     * game reads 30, a 60 fps game reads 60). Duplicated frames carry only
+     * A/D noise; real content updates touch >= 5% of the samples at >= 1
+     * luma delta. */
+    if (obs_data_get_int(s, "detect_v3") != 1) {
+        blog(LOG_INFO,
+             "[fps-overlay] tuning to v3 (proven 30/60 fps defaults)");
+        obs_data_set_double(s, "sensitivity", 0.05);
+        obs_data_set_int(s, "pixel_threshold", 1);
+        obs_data_set_int(s, "detect_v3", 1);
+    }
+
+    f->sample_step = (uint32_t)obs_data_get_int(s, "sample_step");
+    f->sensitivity = obs_data_get_double(s, "sensitivity");
+    f->pixel_threshold = (uint32_t)obs_data_get_int(s, "pixel_threshold");
+    f->update_interval = (uint32_t)obs_data_get_int(s, "update_interval");
+    f->reliability_check = obs_data_get_bool(s, "reliability_check");
+    f->text_color = (uint32_t)obs_data_get_int(s, "text_color");
+    f->bg_color = (uint32_t)obs_data_get_int(s, "bg_color");
+    f->text_bg_opacity = (int)obs_data_get_int(s, "text_bg_opacity");
+    f->fps_bg_opacity = (int)obs_data_get_int(s, "fps_bg_opacity");
+    f->ft_bg_opacity = (int)obs_data_get_int(s, "ft_bg_opacity");
+    f->position = (int)obs_data_get_int(s, "position");
+    f->offset_x = (int)obs_data_get_int(s, "offset_x");
+    f->offset_y = (int)obs_data_get_int(s, "offset_y");
+
+    f->history_len = (uint32_t)obs_data_get_int(s, "history_len");
+    f->fps_history_len = (uint32_t)obs_data_get_int(s, "fps_history_len");
+    f->fps_graph_w = (uint32_t)obs_data_get_int(s, "fps_graph_w");
+    f->fps_graph_h = (uint32_t)obs_data_get_int(s, "fps_graph_h");
+    f->ft_graph_w = (uint32_t)obs_data_get_int(s, "ft_graph_w");
+    f->ft_graph_h = (uint32_t)obs_data_get_int(s, "ft_graph_h");
+    f->fps_graph_color = (uint32_t)obs_data_get_int(s, "fps_graph_color");
+    f->ft_graph_color = (uint32_t)obs_data_get_int(s, "ft_graph_color");
+    f->fps_pos = (int)obs_data_get_int(s, "fps_pos");
+    f->fps_off_x = (int)obs_data_get_int(s, "fps_off_x");
+    f->fps_off_y = (int)obs_data_get_int(s, "fps_off_y");
+    f->ft_pos = (int)obs_data_get_int(s, "ft_pos");
+    f->ft_off_x = (int)obs_data_get_int(s, "ft_off_x");
+    f->ft_off_y = (int)obs_data_get_int(s, "ft_off_y");
+    f->fps_axis_max = obs_data_get_double(s, "fps_axis_max");
+    f->fps_vgrid_step = (int)obs_data_get_int(s, "fps_vgrid_step");
+    f->ft_axis_max = obs_data_get_double(s, "ft_axis_max");
+    f->tear_detect = obs_data_get_bool(s, "tear_detect");
+    f->tear_threshold = obs_data_get_double(s, "tear_threshold");
+    f->show_fps_graph = obs_data_get_bool(s, "show_fps_graph");
+    f->show_ft_graph = obs_data_get_bool(s, "show_ft_graph");
+    f->show_win = obs_data_get_bool(s, "show_win");
+    f->show_chg = obs_data_get_bool(s, "show_chg");
+    f->show_newdup = obs_data_get_bool(s, "show_newdup");
+
+    obs_data_t *font = obs_data_get_obj(s, "font");
+    if (font) {
+        f->font_face = obs_data_get_string(font, "face");
+        f->font_size = (int)obs_data_get_int(font, "size");
+        f->font_flags = (uint32_t)obs_data_get_int(font, "flags");
+        obs_data_release(font);
+    }
+    if (f->font_face.empty())
+        f->font_face = "Impact";
+    if (f->font_size <= 0)
+        f->font_size = 20;
+    if (f->sample_step < 1)
+        f->sample_step = 1;
+    if (f->update_interval < 1)
+        f->update_interval = 1;
+    if (f->pixel_threshold < 1)
+        f->pixel_threshold = 1;
+    if (f->sensitivity < 0.0)
+        f->sensitivity = 0.0005;
+    if (f->history_len < 2)
+        f->history_len = 120;
+    if (f->fps_history_len != 30 && f->fps_history_len != 60 &&
+        f->fps_history_len != 90 && f->fps_history_len != 120 &&
+        f->fps_history_len != 240)
+        f->fps_history_len = 120;
+    if (f->fps_graph_w < 40)
+        f->fps_graph_w = 1800;
+    if (f->fps_graph_h < 24)
+        f->fps_graph_h = 150;
+    if (f->ft_graph_w < 40)
+        f->ft_graph_w = 900;
+    if (f->ft_graph_h < 24)
+        f->ft_graph_h = 150;
+    if (f->fps_axis_max < 10.0)
+        f->fps_axis_max = 60.0;
+    if (f->fps_vgrid_step != 0 && f->fps_vgrid_step != 30 &&
+        f->fps_vgrid_step != 60)
+        f->fps_vgrid_step = 60;
+    if (f->ft_axis_max < 4.0)
+        f->ft_axis_max = 100.0;
+    if (f->fps_pos < 0 || f->fps_pos > 8)
+        f->fps_pos = 6;
+    if (f->ft_pos < 0 || f->ft_pos > 8)
+        f->ft_pos = 6;
+    if (f->tear_threshold < 0.05)
+        f->tear_threshold = 0.35;
+    if (f->text_bg_opacity < 0 || f->text_bg_opacity > 100)
+        f->text_bg_opacity = 0;
+    if (f->fps_bg_opacity < 0 || f->fps_bg_opacity > 100)
+        f->fps_bg_opacity = 20;
+    if (f->ft_bg_opacity < 0 || f->ft_bg_opacity > 100)
+        f->ft_bg_opacity = 50;
+}
+
+static const char *fps_overlay_get_name(void *data)
+{
+    (void)data;
+    return obs_module_text("FPSOverlay.Name");
+}
+
+static void *fps_overlay_create(obs_data_t *settings, obs_source_t *source)
+{
+    auto *f = new fps_overlay_filter();
+    f->context = source;
+    fps_overlay_load_settings(f, settings);
+    blog(LOG_INFO, "[fps-overlay] filter created on source '%s'",
+         obs_source_get_name(f->context));
+    return f;
+}
+
+static void fps_overlay_destroy(void *data)
+{
+    auto *f = (fps_overlay_filter *)data;
+    obs_enter_graphics();
+    if (f->surf_text.tex) gs_texture_destroy(f->surf_text.tex);
+    if (f->surf_fps.tex)  gs_texture_destroy(f->surf_fps.tex);
+    if (f->surf_ft.tex)   gs_texture_destroy(f->surf_ft.tex);
+    obs_leave_graphics();
+    f->surf_text.tex = f->surf_fps.tex = f->surf_ft.tex = nullptr;
+    blog(LOG_INFO, "[fps-overlay] filter destroyed");
+    delete f;
+}
+
+static void fps_overlay_update(void *data, obs_data_t *settings)
+{
+    auto *f = (fps_overlay_filter *)data;
+
+    const uint32_t old_step = f->sample_step;
+    const uint32_t old_pix = f->pixel_threshold;
+    const uint32_t old_len = f->history_len;
+    const uint32_t old_fps_len = f->fps_history_len;
+    fps_overlay_load_settings(f, settings);
+    if (old_step != f->sample_step || old_pix != f->pixel_threshold)
+        f->analyzer.reset();
+    if (old_len != f->history_len || old_fps_len != f->fps_history_len) {
+        std::lock_guard<std::mutex> lk(f->mtx);
+        if (old_fps_len != f->fps_history_len) {
+            f->fps_hist.clear();
+            f->pub_fps_hist.clear();
+        }
+        if (old_len != f->history_len) {
+            f->ft_hist.clear();
+            f->pub_ft_hist.clear();
+        }
+    }
+}
+
+static void fps_overlay_defaults(obs_data_t *s)
+{
+    obs_data_set_default_double(s, "sensitivity", 0.0005);
+    obs_data_set_default_int(s, "sample_step", 3);
+    obs_data_set_default_int(s, "pixel_threshold", 1);
+    obs_data_set_default_int(s, "update_interval", 1);
+    obs_data_set_default_bool(s, "reliability_check", true);
+    obs_data_set_default_int(s, "text_color", 0xFFFFFFFF);
+    obs_data_set_default_int(s, "bg_color", 0xFF000000);
+    obs_data_set_default_int(s, "text_bg_opacity", 0);
+    obs_data_set_default_int(s, "fps_bg_opacity", 20);
+    obs_data_set_default_int(s, "ft_bg_opacity", 50);
+    obs_data_set_default_int(s, "position", 0);
+    obs_data_set_default_int(s, "offset_x", 10);
+    obs_data_set_default_int(s, "offset_y", 8);
+    /* note: intentionally no detect_v2 default — see load_settings */
+    obs_data_set_default_int(s, "history_len", 120);
+    obs_data_set_default_int(s, "fps_history_len", 120);
+    obs_data_set_default_int(s, "fps_graph_w", 1800);
+    obs_data_set_default_int(s, "fps_graph_h", 150);
+    obs_data_set_default_int(s, "ft_graph_w", 900);
+    obs_data_set_default_int(s, "ft_graph_h", 150);
+    obs_data_set_default_int(s, "fps_graph_color", 0xFFFFD400);
+    obs_data_set_default_int(s, "ft_graph_color", 0xFF00B4FF);
+    obs_data_set_default_int(s, "fps_pos", 6);
+    obs_data_set_default_int(s, "fps_off_x", 8);
+    obs_data_set_default_int(s, "fps_off_y", 8);
+    obs_data_set_default_int(s, "ft_pos", 6);
+    obs_data_set_default_int(s, "ft_off_x", 8);
+    obs_data_set_default_int(s, "ft_off_y", 180);
+    obs_data_set_default_double(s, "fps_axis_max", 60.0);
+    obs_data_set_default_int(s, "fps_vgrid_step", 60);
+    obs_data_set_default_double(s, "ft_axis_max", 100.0);
+    obs_data_set_default_bool(s, "tear_detect", true);
+    obs_data_set_default_double(s, "tear_threshold", 0.35);
+    obs_data_set_default_bool(s, "show_fps_graph", true);
+    obs_data_set_default_bool(s, "show_ft_graph", true);
+    obs_data_set_default_bool(s, "show_win", true);
+    obs_data_set_default_bool(s, "show_chg", false);
+    obs_data_set_default_bool(s, "show_newdup", false);
+
+    /* Font default: the tuned look is Impact 20. Stored as an OBS font
+     * object so the font picker shows it on a fresh instance. */
+    obs_data_t *font = obs_data_create();
+    obs_data_set_string(font, "face", "Impact");
+    obs_data_set_string(font, "style", "Regular");
+    obs_data_set_int(font, "size", 20);
+    obs_data_set_int(font, "flags", 0);
+    obs_data_set_default_obj(s, "font", font);
+    obs_data_release(font);
+}
+
+static obs_properties_t *fps_overlay_properties(void *unused)
+{
+    (void)unused;
+    obs_properties_t *p = obs_properties_create();
+
+    /* --- Detection --- */
+    obs_properties_t *g_det = obs_properties_create();
+    /* Capped at 5%: higher values would classify almost everything as a
+     * duplicate and brick the reading (the old range went up to 500%). */
+    obs_properties_add_float_slider(g_det, "sensitivity",
+                                    "Detection threshold (fraction of changed samples)",
+                                    0.0, 0.05, 0.0001);
+    obs_properties_add_int_slider(g_det, "pixel_threshold",
+                                  "Pixel threshold (luma)", 1, 64, 1);
+    obs_properties_add_int_slider(g_det, "sample_step", "Sampling step (px)",
+                                  1, 32, 1);
+    obs_properties_add_int(g_det, "update_interval", "Update interval (s)", 1,
+                           10, 1);
+    obs_properties_add_bool(g_det, "reliability_check", "Reliability check");
+    obs_properties_add_group(p, "grp_detection", "Detection", OBS_GROUP_NORMAL,
+                             g_det);
+
+    /* --- Text overlay --- */
+    obs_properties_t *g_txt = obs_properties_create();
+    obs_properties_add_font(g_txt, "font", "Font");
+    obs_properties_add_color(g_txt, "text_color", "Text color");
+    obs_properties_add_color(g_txt, "bg_color", "Background color");
+    obs_properties_add_int_slider(g_txt, "text_bg_opacity",
+                                  "Background opacity (%)", 0, 100, 1);
+    obs_property_t *pos = obs_properties_add_list(
+        g_txt, "position", "Position", OBS_COMBO_TYPE_LIST,
+        OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(pos, "Top Left", 0);
+    obs_property_list_add_int(pos, "Top Center", 1);
+    obs_property_list_add_int(pos, "Top Right", 2);
+    obs_property_list_add_int(pos, "Middle Left", 3);
+    obs_property_list_add_int(pos, "Center", 4);
+    obs_property_list_add_int(pos, "Middle Right", 5);
+    obs_property_list_add_int(pos, "Bottom Left", 6);
+    obs_property_list_add_int(pos, "Bottom Center", 7);
+    obs_property_list_add_int(pos, "Bottom Right", 8);
+    obs_properties_add_int(g_txt, "offset_x", "Offset X (px)", 0, 200, 1);
+    obs_properties_add_int(g_txt, "offset_y", "Offset Y (px)", 0, 200, 1);
+    obs_properties_add_bool(g_txt, "show_win",
+                            "Show 'win FPS | frametime (ms)' line");
+    obs_properties_add_bool(g_txt, "show_chg",
+                            "Show 'chg %' (changed-pixel ratio) line");
+    obs_properties_add_bool(g_txt, "show_newdup",
+                            "Show 'new | dup | tear' counters line");
+    obs_properties_add_group(p, "grp_text", "Text overlay", OBS_GROUP_NORMAL,
+                             g_txt);
+
+    /* --- Framerate (FPS) graph --- */
+    obs_properties_t *g_fps = obs_properties_create();
+    obs_properties_add_bool(g_fps, "show_fps_graph",
+                            "Show framerate (FPS) graph");
+    obs_property_t *fhl = obs_properties_add_list(
+        g_fps, "fps_history_len", "History length (frames)",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(fhl, "30 frames (0.5 s at 60 fps)", 30);
+    obs_property_list_add_int(fhl, "60 frames (1 s at 60 fps)", 60);
+    obs_property_list_add_int(fhl, "90 frames (1.5 s at 60 fps)", 90);
+    obs_property_list_add_int(fhl, "120 frames (2 s at 60 fps)", 120);
+    obs_property_list_add_int(fhl, "240 frames (4 s at 60 fps)", 240);
+    obs_properties_add_int(g_fps, "fps_graph_w", "Width (px)", 100, 3840, 10);
+    obs_properties_add_int(g_fps, "fps_graph_h", "Height (px)", 40, 2160, 10);
+    obs_properties_add_color(g_fps, "fps_graph_color", "Line color");
+    obs_properties_add_int_slider(g_fps, "fps_bg_opacity",
+                                  "Background opacity (%)", 0, 100, 1);
+    obs_property_t *fpos = obs_properties_add_list(
+        g_fps, "fps_pos", "Position", OBS_COMBO_TYPE_LIST,
+        OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(fpos, "Top Left", 0);
+    obs_property_list_add_int(fpos, "Top Center", 1);
+    obs_property_list_add_int(fpos, "Top Right", 2);
+    obs_property_list_add_int(fpos, "Middle Left", 3);
+    obs_property_list_add_int(fpos, "Center", 4);
+    obs_property_list_add_int(fpos, "Middle Right", 5);
+    obs_property_list_add_int(fpos, "Bottom Left", 6);
+    obs_property_list_add_int(fpos, "Bottom Center", 7);
+    obs_property_list_add_int(fpos, "Bottom Right", 8);
+    obs_properties_add_int(g_fps, "fps_off_x", "Offset X (px)", 0, 400, 1);
+    obs_properties_add_int(g_fps, "fps_off_y", "Offset Y (px)", 0, 400, 1);
+    obs_property_t *fax = obs_properties_add_list(
+        g_fps, "fps_axis_max", "Axis max (fps)", OBS_COMBO_TYPE_LIST,
+        OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(fax, "30", 30);
+    obs_property_list_add_int(fax, "60", 60);
+    obs_property_list_add_int(fax, "120", 120);
+    obs_property_list_add_int(fax, "240", 240);
+    obs_property_t *vg = obs_properties_add_list(
+        g_fps, "fps_vgrid_step", "Second gridlines (vertical)",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(vg, "Off", 0);
+    obs_property_list_add_int(vg, "Every 30 frames (1 s at 30 fps)", 30);
+    obs_property_list_add_int(vg, "Every 60 frames (1 s at 60 fps)", 60);
+    obs_properties_add_group(p, "grp_fps", "Framerate (FPS) graph",
+                             OBS_GROUP_NORMAL, g_fps);
+
+    /* --- Frametime graph --- */
+    obs_properties_t *g_ft = obs_properties_create();
+    obs_properties_add_bool(g_ft, "show_ft_graph", "Show frametime graph");
+    obs_properties_add_int(g_ft, "ft_graph_w", "Width (px)", 100, 3840, 10);
+    obs_properties_add_int(g_ft, "ft_graph_h", "Height (px)", 40, 2160, 10);
+    obs_properties_add_color(g_ft, "ft_graph_color", "Line color");
+    obs_properties_add_int_slider(g_ft, "ft_bg_opacity",
+                                  "Background opacity (%)", 0, 100, 1);
+    obs_property_t *tpos = obs_properties_add_list(
+        g_ft, "ft_pos", "Position", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(tpos, "Top Left", 0);
+    obs_property_list_add_int(tpos, "Top Center", 1);
+    obs_property_list_add_int(tpos, "Top Right", 2);
+    obs_property_list_add_int(tpos, "Middle Left", 3);
+    obs_property_list_add_int(tpos, "Center", 4);
+    obs_property_list_add_int(tpos, "Middle Right", 5);
+    obs_property_list_add_int(tpos, "Bottom Left", 6);
+    obs_property_list_add_int(tpos, "Bottom Center", 7);
+    obs_property_list_add_int(tpos, "Bottom Right", 8);
+    obs_properties_add_int(g_ft, "ft_off_x", "Offset X (px)", 0, 400, 1);
+    obs_properties_add_int(g_ft, "ft_off_y", "Offset Y (px)", 0, 400, 1);
+    obs_properties_add_float_slider(g_ft, "ft_axis_max", "Axis max (ms)", 8.0,
+                                    240.0, 0.5);
+    obs_properties_add_int(g_ft, "history_len", "History length (frames)",
+                           30, 600, 30);
+    obs_properties_add_group(p, "grp_ft", "Frametime graph", OBS_GROUP_NORMAL,
+                             g_ft);
+
+    /* --- Tearing --- */
+    obs_properties_t *g_tear = obs_properties_create();
+    obs_properties_add_bool(g_tear, "tear_detect", "Tearing detection");
+    obs_properties_add_float_slider(g_tear, "tear_threshold",
+                                    "Tear band threshold (fraction of height)",
+                                    0.1, 0.9, 0.05);
+    obs_properties_add_group(p, "grp_tear", "Tearing", OBS_GROUP_NORMAL,
+                             g_tear);
+
+    return p;
+}
+
+static fsx::PixFmt map_format(enum video_format fmt)
+{
+    switch (fmt) {
+    case VIDEO_FORMAT_I420: return fsx::PixFmt::I420;
+    case VIDEO_FORMAT_NV12: return fsx::PixFmt::NV12;
+    case VIDEO_FORMAT_YVYU: return fsx::PixFmt::YVYU;
+    case VIDEO_FORMAT_YUY2: return fsx::PixFmt::YUY2;
+    case VIDEO_FORMAT_UYVY: return fsx::PixFmt::UYVY;
+    case VIDEO_FORMAT_RGBA: return fsx::PixFmt::RGBA;
+    case VIDEO_FORMAT_BGRA: return fsx::PixFmt::BGRA;
+    case VIDEO_FORMAT_BGRX: return fsx::PixFmt::BGRX;
+    case VIDEO_FORMAT_Y800: return fsx::PixFmt::Y800;
+    case VIDEO_FORMAT_I444: return fsx::PixFmt::I444;
+    case VIDEO_FORMAT_I422: return fsx::PixFmt::I422;
+    default: return fsx::PixFmt::Unknown;
+    }
+}
+
+static struct obs_source_frame *
+fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
+{
+    auto *f = (struct fps_overlay_filter *)data;
+
+    f->width = frame->width;
+    f->height = frame->height;
+
+    const fsx::PixFmt fmt = map_format(frame->format);
+    if (fmt == fsx::PixFmt::Unknown) {
+        if (f->first_frame)
+            blog(LOG_WARNING,
+                 "[fps-overlay] unsupported video format %d: FPS not measured",
+                 (int)frame->format);
+        return frame;
+    }
+
+    bool is_new = false;
+    double changed_ratio = 0.0;
+    double mean_diff = 0.0;
+    double band_frac = 0.0;
+    f->analyzer.process(frame->data, frame->linesize, fmt, frame->width,
+                        frame->height, f->sample_step, f->pixel_threshold,
+                        f->sensitivity, &is_new, &changed_ratio, &mean_diff,
+                        &band_frac);
+
+    const uint64_t ts = frame->timestamp;
+
+    if (f->first_frame) {
+        f->first_frame = false;
+        f->window_start_ns = ts;
+        f->last_new_ts_ns = ts;
+        f->first_ts_ns = ts;
+        blog(LOG_INFO,
+             "[fps-overlay] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)",
+             frame->width, frame->height, (int)frame->format, f->sample_step,
+             f->sensitivity, f->pixel_threshold);
+        return frame;
+    }
+
+    if (is_new) {
+        if (f->last_new_ts_ns != 0 && ts > f->last_new_ts_ns) {
+            f->last_frametime_ms =
+                (double)(ts - f->last_new_ts_ns) / 1000000.0;
+            const double inst =
+                f->last_frametime_ms > 0.0
+                    ? 1000.0 / f->last_frametime_ms
+                    : 0.0;
+            f->ema_fps =
+                f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
+        }
+        f->last_new_ts_ns = ts;
+        f->last_ft_hist = f->last_frametime_ms;
+        f->new_total++;
+        f->window_new++;
+    } else {
+        f->dup_total++;
+        f->window_dup++;
+    }
+
+    /* tear: changes confined to a narrow horizontal band */
+    if (f->tear_detect && is_new && band_frac <= f->tear_threshold) {
+        f->tear_total++;
+        f->window_tears++;
+    }
+
+    /* publish metrics + history for the graphics thread */
+    {
+        std::lock_guard<std::mutex> lk(f->mtx);
+        f->pub_fps = f->ema_fps;
+        f->pub_frametime_ms = f->last_frametime_ms;
+        f->pub_new_total = f->new_total;
+        f->pub_dup_total = f->dup_total;
+        f->pub_tear_total = f->tear_total;
+        f->pub_measured = true;
+        f->pub_chg = changed_ratio;
+        const double elapsed_s =
+            ts > f->window_start_ns
+                ? (double)(ts - f->window_start_ns) / 1000000000.0
+                : 0.0;
+        f->pub_win_fps =
+            elapsed_s > 0.0 ? (double)f->window_new / elapsed_s : 0.0;
+
+        f->fps_hist.push_back(f->ema_fps);
+        f->ft_hist.push_back(f->last_ft_hist);
+        if (f->fps_hist.size() > f->fps_history_len)
+            f->fps_hist.erase(f->fps_hist.begin());
+        if (f->ft_hist.size() > f->history_len)
+            f->ft_hist.erase(f->ft_hist.begin());
+        f->pub_fps_hist = f->fps_hist;
+        f->pub_ft_hist = f->ft_hist;
+    }
+
+    const uint64_t interval_ns =
+        (uint64_t)f->update_interval * 1000000000ull;
+    if (ts - f->window_start_ns >= interval_ns) {
+        const double secs = (double)(ts - f->window_start_ns) / 1000000000.0;
+        const double win_fps =
+            secs > 0.0 ? (double)f->window_new / secs : 0.0;
+        blog(LOG_INFO,
+             "[fps-overlay] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
+             "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
+             "band=%.3f",
+             win_fps, (unsigned long long)f->window_new,
+             (unsigned long long)f->window_dup,
+             (unsigned long long)f->window_tears, f->last_frametime_ms,
+             (unsigned long long)f->new_total,
+             (unsigned long long)f->dup_total,
+             (unsigned long long)f->tear_total, changed_ratio * 100.0,
+             band_frac);
+        f->window_start_ns = ts;
+        f->window_new = 0;
+        f->window_dup = 0;
+        f->window_tears = 0;
+    }
+
+    return frame;
+}
+
+/* ---- overlay rendering (graphics thread only) ---- */
+
+static void fps_overlay_anchor(int W, int H, int ow, int oh, int position,
+                               int off_x, int off_y, int *x, int *y)
+{
+    switch (position) {
+    case 1:  *x = (W - ow) / 2; *y = off_y; break;                /* TC */
+    case 2:  *x = W - ow - off_x; *y = off_y; break;              /* TR */
+    case 3:  *x = off_x; *y = (H - oh) / 2; break;                /* ML */
+    case 4:  *x = (W - ow) / 2; *y = (H - oh) / 2; break;         /* C  */
+    case 5:  *x = W - ow - off_x; *y = (H - oh) / 2; break;       /* MR */
+    case 6:  *x = off_x; *y = H - oh - off_y; break;              /* BL */
+    case 7:  *x = (W - ow) / 2; *y = H - oh - off_y; break;       /* BC */
+    case 8:  *x = W - ow - off_x; *y = H - oh - off_y; break;     /* BR */
+    default: *x = off_x; *y = off_y; break;                       /* TL */
+    }
+}
+
+/* Draw one line graph (fps or frametime) into the overlay image.
+ * Fixed axis_max; grid divisions labeled with the axis values, a caption
+ * top-left and the current value top-right. */
+static void overlay_draw_graph(QPainter &p, const std::vector<double> &vals,
+                               int x, int y, int w, int h,
+                               uint32_t line_color, uint32_t grid_color,
+                               double axis_max, int divisions,
+                               const char *caption, const QFont &label_font,
+                               uint32_t label_color, int decimals,
+                               int vgrid_step)
+{
+    if (w < 40 || h < 24)
+        return;
+
+    QFontMetrics lfm(label_font);
+
+    /* left margin sized to the widest axis label so every value label
+     * (including the top/bottom gridlines) stays fully visible */
+    char wbuf[16];
+    std::snprintf(wbuf, sizeof(wbuf), "%.*f", decimals, axis_max);
+    const int lm = lfm.horizontalAdvance(QString::fromLatin1(wbuf)) + 6;
+    const int px = x + lm;
+    const int pw = w - lm;
+    if (pw < 8)
+        return;
+
+    int gr, gg, gb, ga;
+    split_color(grid_color, &gr, &gg, &gb, &ga);
+    int kr, kg, kb, ka;
+    split_color(label_color, &kr, &kg, &kb, &ka);
+
+    for (int i = 0; i <= divisions; i++) {
+        double lvl = axis_max * (double)i / (double)divisions;
+        int gy = y + h - 1 - (int)((double)(h - 1) * (lvl / axis_max));
+        p.setPen(QPen(QColor(gr, gg, gb, 90), 1));
+        p.drawLine(px, gy, x + w - 1, gy);
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.*f", decimals, lvl);
+        p.setFont(label_font);
+        p.setPen(QColor(kr, kg, kb, 200));
+        QString lbl = QString::fromLatin1(buf);
+        int lby = gy + lfm.ascent() / 2 - 1;
+        if (lby < y + lfm.ascent())
+            lby = y + lfm.ascent();
+        if (lby > y + h - 1 - lfm.descent())
+            lby = y + h - 1 - lfm.descent();
+        p.drawText(px - 4 - lfm.horizontalAdvance(lbl), lby, lbl);
+    }
+
+    /* vertical time gridlines: one sample = one frame, so a line every
+     * vgrid_step samples marks one second at that frame rate */
+    if (vgrid_step > 0 && vals.size() > 1) {
+        const int vn = (int)vals.size();
+        p.setPen(QPen(QColor(gr, gg, gb, 90), 1));
+        for (int i = vn - 1 - vgrid_step; i > 0; i -= vgrid_step) {
+            int gx = px + (int)((double)i * (double)(pw - 1) /
+                                (double)(vn - 1));
+            p.drawLine(gx, y, gx, y + h - 1);
+        }
+    }
+
+    int lr, lg, lb, la;
+    split_color(line_color, &lr, &lg, &lb, &la);
+    p.setPen(QPen(QColor(lr, lg, lb, la), 1));
+
+    QPolygonF poly;
+    const size_t n = vals.size();
+    for (size_t i = 0; i < n; i++) {
+        double v = vals[i];
+        if (v > axis_max)
+            v = axis_max;
+        double sx = (double)px + (double)i * (double)(pw - 1) /
+                                 (double)(n - 1);
+        double sy = (double)y + (double)h - 1.0 -
+                    (double)(h - 1) * (v / axis_max);
+        poly << QPointF(sx, sy);
+    }
+    p.drawPolyline(poly);
+
+    /* caption centered at the top, current value top-right */
+    p.setFont(label_font);
+    p.setPen(QColor(kr, kg, kb, 230));
+    QString cap = QString::fromUtf8(caption);
+    p.drawText(px + (pw - lfm.horizontalAdvance(cap)) / 2,
+               y + lfm.ascent() + 1, cap);
+    if (n > 0) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.*f", decimals, vals[n - 1]);
+        QString cur = QString::fromLatin1(buf);
+        p.drawText(x + w - 2 - lfm.horizontalAdvance(cur),
+                   y + lfm.ascent() + 1, cur);
+    }
+}
+
+/* (Re)create or update the gs_texture backing one overlay surface. */
+static void surface_upload(fps_overlay_filter::surf_t *sf, const QImage &img)
+{
+    if (!sf->tex || sf->w != (uint32_t)img.width() ||
+        sf->h != (uint32_t)img.height()) {
+        if (sf->tex)
+            gs_texture_destroy(sf->tex);
+        sf->tex = gs_texture_create((uint32_t)img.width(),
+                                    (uint32_t)img.height(), GS_RGBA, 1,
+                                    nullptr, GS_DYNAMIC);
+        sf->w = (uint32_t)img.width();
+        sf->h = (uint32_t)img.height();
+    }
+    if (sf->tex)
+        gs_texture_set_image(sf->tex, img.bits(), img.bytesPerLine(), false);
+}
+
+static void fps_overlay_repaint(fps_overlay_filter *f)
+{
+    double fps;
+    double ft;
+    uint64_t nt;
+    uint64_t dt;
+    uint64_t tt;
+    double chg;
+    double wfps;
+    bool measured;
+    std::vector<double> fps_hist;
+    std::vector<double> ft_hist;
+    {
+        std::lock_guard<std::mutex> lk(f->mtx);
+        fps = f->pub_fps;
+        ft = f->pub_frametime_ms;
+        nt = f->pub_new_total;
+        dt = f->pub_dup_total;
+        tt = f->pub_tear_total;
+        chg = f->pub_chg;
+        wfps = f->pub_win_fps;
+        measured = f->pub_measured;
+        fps_hist = f->pub_fps_hist;
+        ft_hist = f->pub_ft_hist;
+    }
+
+    const int pad = 6;
+    QFont font(QString::fromStdString(f->font_face), f->font_size);
+    font.setBold((f->font_flags & OBS_FONT_BOLD) != 0);
+    font.setItalic((f->font_flags & OBS_FONT_ITALIC) != 0);
+    QFontMetrics fm(font);
+    QFont sfont(QString::fromStdString(f->font_face),
+                std::max(9, f->font_size * 3 / 4));
+
+    /* ---- text surface ---- */
+    {
+        char l1[64], l2[64], l3[64], l4[64];
+        if (measured) {
+            std::snprintf(l1, sizeof(l1), "FPS %.1f", fps);
+            std::snprintf(l2, sizeof(l2), "win %.1f | %.1f ms", wfps, ft);
+            std::snprintf(l3, sizeof(l3), "chg %.2f%%", chg * 100.0);
+            std::snprintf(l4, sizeof(l4), "new %llu | dup %llu | tear %llu",
+                          (unsigned long long)nt, (unsigned long long)dt,
+                          (unsigned long long)tt);
+        } else {
+            std::snprintf(l1, sizeof(l1), "FPS --");
+            std::snprintf(l2, sizeof(l2), "win --");
+            std::snprintf(l3, sizeof(l3), "chg --");
+            std::snprintf(l4, sizeof(l4), "measuring...");
+        }
+
+        /* assemble the visible lines (l1/FPS is always shown) */
+        std::vector<const char *> lines;
+        lines.push_back(l1);
+        if (f->show_win)
+            lines.push_back(l2);
+        if (f->show_chg)
+            lines.push_back(l3);
+        if (f->show_newdup)
+            lines.push_back(l4);
+        const int nlines = (int)lines.size();
+
+        const int line_h = fm.height();
+        int text_w = 0;
+        for (int i = 0; i < nlines; i++)
+            text_w = std::max(
+                text_w, fm.horizontalAdvance(QString::fromLatin1(lines[i])));
+
+        const int w = text_w + pad * 2;
+        const int h = line_h * nlines + pad * 2;
+
+        QImage img(std::max(w, 1), std::max(h, 1), QImage::Format_RGBA8888);
+        img.fill(Qt::transparent);
+
+        QPainter painter(&img);
+        int br, bg, bb, ba;
+        split_color(f->bg_color, &br, &bg, &bb, &ba);
+        const int alpha = f->text_bg_opacity * 255 / 100;
+        if (alpha > 0) {
+            painter.setBrush(QColor(br, bg, bb, alpha));
+            painter.setPen(Qt::NoPen);
+            painter.drawRoundedRect(0, 0, img.width(), img.height(), 4, 4);
+        }
+        int tr, tg, tb, ta;
+        split_color(f->text_color, &tr, &tg, &tb, &ta);
+        painter.setFont(font);
+        painter.setPen(QColor(tr, tg, tb, ta));
+        int yy = fm.ascent() + pad;
+        for (int i = 0; i < nlines; i++) {
+            painter.drawText(pad, yy, QString::fromLatin1(lines[i]));
+            yy += line_h;
+        }
+        painter.end();
+
+        surface_upload(&f->surf_text, img);
+    }
+
+    /* ---- graph surfaces (fps and frametime are separate) ---- */
+    {
+        if (f->show_fps_graph) {
+            const int gw = (int)f->fps_graph_w;
+            const int gh = (int)f->fps_graph_h;
+
+            QImage img(gw, gh, QImage::Format_RGBA8888);
+            img.fill(Qt::transparent);
+            QPainter painter(&img);
+            int br, bg, bb, ba;
+            split_color(f->bg_color, &br, &bg, &bb, &ba);
+            const int alpha = f->fps_bg_opacity * 255 / 100;
+            if (alpha > 0) {
+                painter.setBrush(QColor(br, bg, bb, alpha));
+                painter.setPen(Qt::NoPen);
+                painter.drawRoundedRect(0, 0, img.width(), img.height(), 4,
+                                       4);
+            }
+            overlay_draw_graph(painter, fps_hist, 0, 0, gw, gh,
+                               f->fps_graph_color, f->bg_color,
+                               f->fps_axis_max, 3, "FPS", sfont,
+                               f->text_color, 0, f->fps_vgrid_step);
+            painter.end();
+            surface_upload(&f->surf_fps, img);
+        }
+
+        if (f->show_ft_graph) {
+            const int gw = (int)f->ft_graph_w;
+            const int gh = (int)f->ft_graph_h;
+
+            QImage img2(gw, gh, QImage::Format_RGBA8888);
+            img2.fill(Qt::transparent);
+            QPainter painter2(&img2);
+            int br2, bg2, bb2, ba2;
+            split_color(f->bg_color, &br2, &bg2, &bb2, &ba2);
+            const int alpha2 = f->ft_bg_opacity * 255 / 100;
+            if (alpha2 > 0) {
+                painter2.setBrush(QColor(br2, bg2, bb2, alpha2));
+                painter2.setPen(Qt::NoPen);
+                painter2.drawRoundedRect(0, 0, img2.width(), img2.height(), 4,
+                                       4);
+            }
+            overlay_draw_graph(painter2, ft_hist, 0, 0, gw, gh,
+                               f->ft_graph_color, f->bg_color, f->ft_axis_max,
+                               3, "Frame time (ms)", sfont, f->text_color, 2,
+                               0);
+            painter2.end();
+            surface_upload(&f->surf_ft, img2);
+        }
+    }
+}
+
+/* Draw one prepared surface at its configured anchor. */
+static void draw_surface(fps_overlay_filter *f,
+                         fps_overlay_filter::surf_t *sf, int position,
+                         int off_x, int off_y)
+{
+    if (!sf->tex || !f->draw_tech)
+        return;
+
+    int x = 0, y = 0;
+    fps_overlay_anchor((int)f->width, (int)f->height, (int)sf->w, (int)sf->h,
+                       position, off_x, off_y, &x, &y);
+
+    gs_blend_state_push();
+    gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+    gs_technique_begin(f->draw_tech);
+    gs_technique_begin_pass(f->draw_tech, 0);
+    if (f->draw_image)
+        gs_effect_set_texture(f->draw_image, sf->tex);
+    gs_matrix_push();
+    gs_matrix_translate3f((float)x, (float)y, 0.0f);
+    gs_draw_sprite(sf->tex, 0, sf->w, sf->h);
+    gs_matrix_pop();
+    gs_technique_end_pass(f->draw_tech);
+    gs_technique_end(f->draw_tech);
+    gs_blend_state_pop();
+}
+
+/* Draw the frame into the filter texrender and composite the overlays on top.
+ * Always renders with the OBS base effect (which has the "image" param), the
+ * same pattern used by mask-filter.c — this eliminates the per-frame
+ * "effect_setval_inline: invalid param" log spam caused by NULL effect params. */
+static void fps_overlay_video_render(void *data, gs_effect_t *effect)
+{
+    auto *f = (fps_overlay_filter *)data;
+    (void)effect;
+
+    obs_source_skip_video_filter(f->context);
+    if (!obs_source_process_filter_begin(f->context, GS_RGBA,
+                                         OBS_NO_DIRECT_RENDERING))
+        return;
+
+    gs_effect_t *def = f->draw_effect;
+    if (!def) {
+        def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+        f->draw_effect = def;
+        f->draw_tech = gs_effect_get_technique(def, "Draw");
+        f->draw_image = gs_effect_get_param_by_name(def, "image");
+    }
+    if (!f->render_diag_done) {
+        f->render_diag_done = true;
+        blog(LOG_INFO,
+             "[fps-overlay] render init: effect=%p tech=%p image=%p (text "
+             "%ux%u)",
+             (void *)def, (void *)f->draw_tech, (void *)f->draw_image,
+             f->surf_text.w, f->surf_text.h);
+    }
+
+    obs_source_process_filter_tech_end(f->context, def, f->width, f->height,
+                                       "Draw");
+
+    /* repaint at ~30 Hz */
+    const uint64_t now = os_gettime_ns();
+    if (!f->surf_text.tex || now - f->last_overlay_ns >= 33000000ull) {
+        fps_overlay_repaint(f);
+        f->last_overlay_ns = now;
+    }
+
+    draw_surface(f, &f->surf_text, f->position, f->offset_x, f->offset_y);
+    if (f->show_fps_graph)
+        draw_surface(f, &f->surf_fps, f->fps_pos, f->fps_off_x, f->fps_off_y);
+    if (f->show_ft_graph)
+        draw_surface(f, &f->surf_ft, f->ft_pos, f->ft_off_x, f->ft_off_y);
+
+    /* Do NOT call obs_source_process_filter_end here: it re-blits the
+     * unmodified input texture over the overlay (a second render_filter_tex
+     * pass). The frame is already complete: tech_end blitted the input and
+     * the overlay sprite was drawn on top. */
+}
+
+bool obs_module_load(void)
+{
+    struct obs_source_info info = {0};
+    info.id = "fps_overlay";
+    info.type = OBS_SOURCE_TYPE_FILTER;
+    info.output_flags = OBS_SOURCE_VIDEO;
+    info.get_name = fps_overlay_get_name;
+    info.create = fps_overlay_create;
+    info.destroy = fps_overlay_destroy;
+    info.update = fps_overlay_update;
+    info.get_defaults = fps_overlay_defaults;
+    info.get_properties = fps_overlay_properties;
+    info.filter_video = fps_overlay_filter_video;
+    info.video_render = fps_overlay_video_render;
+
+    obs_register_source(&info);
+
+    blog(LOG_INFO, "[fps-overlay] plugin loaded (version %s)",
+         FPS_OVERLAY_VERSION);
+    return true;
+}
