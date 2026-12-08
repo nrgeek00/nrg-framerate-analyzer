@@ -30,13 +30,13 @@
   },
   "platformConfig": {
     "macos": {
-      "bundleId": "com.kopyto.fps-overlay"
+      "bundleId": "com.nrgeek00.nrgframerateanalyzer"
     }
   },
-  "name": "fps-overlay",
-  "displayName": "FPS Overlay",
-  "version": "0.9.4",
-  "author": "fps-overlay contributors",
-  "website": "",
+  "name": "nrg-framerate-analyzer",
+  "displayName": "NRG Framerate Analyzer",
+  "version": "0.9.5",
+  "author": "NRGeek",
+  "website": "https://github.com/nrgeek00/nrg-framerate-analyzer",
   "email": ""
 }

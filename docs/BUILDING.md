@@ -32,7 +32,7 @@ cmake --build --preset windows-x64
 The binary is written to:
 
 ```
-build_x64\Release\fps-overlay.dll
+build_x64\Release\nrg-framerate-analyzer.dll
 ```
 
 If `cmake` is not on `PATH`, call it by full path — for a standard Visual Studio
@@ -63,7 +63,7 @@ cmake --preset ubuntu-x86_64
 cmake --build --preset ubuntu-x86_64
 ```
 
-Produces `build_x86_64/libfps-overlay.so`.
+Produces `build_x86_64/libnrg-framerate-analyzer.so`.
 
 ## Installing a local build
 
@@ -71,9 +71,9 @@ Close OBS first — the DLL is locked while OBS runs.
 
 | Platform | Destination |
 |----------|-------------|
-| Windows | `C:\Program Files\obs-studio\obs-plugins\64bit\fps-overlay.dll` |
-| macOS | `~/Library/Application Support/obs-studio/plugins/fps-overlay.plugin` |
-| Linux | `~/.config/obs-studio/plugins/fps-overlay/bin/64bit/fps-overlay.so` |
+| Windows | `C:\Program Files\obs-studio\obs-plugins\64bit\nrg-framerate-analyzer.dll` |
+| macOS | `~/Library/Application Support/obs-studio/plugins/nrg-framerate-analyzer.plugin` |
+| Linux | `~/.config/obs-studio/plugins/nrg-framerate-analyzer/bin/64bit/nrg-framerate-analyzer.so` |
 
 On Windows, writing into `Program Files` requires an elevated shell.
 
@@ -94,7 +94,7 @@ and `ccache`.
 
 ## Releases
 
-Push a semantic-version tag (for example `0.9.3`) to `main`/`master`. The
+Push a semantic-version tag (for example `0.9.5`) to `main`/`master`. The
 release workflow builds installers/packages for each platform and attaches them
 to a draft release, which can then be published manually.
 

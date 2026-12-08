@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for taking the time to improve FPS Overlay. This document covers the
+Thanks for taking the time to improve NRG Framerate Analyzer. This document covers the
 practical details: how to build, how the code is organized, and what a good
 pull request looks like.
 
@@ -15,7 +15,7 @@ pull request looks like.
 
 | File | Responsibility |
 |------|----------------|
-| `src/fps-overlay.cpp` | OBS filter lifecycle, settings, rendering, overlay layout |
+| `src/nrg-framerate-analyzer.cpp` | OBS filter lifecycle, settings, rendering, overlay layout |
 | `src/frame-analyzer.hpp` | Pure C++ frame-difference core (no libobs dependency) |
 | `data/locale/en-US.ini` | Localized filter name |
 | `cmake/`, `.github/`, `build-aux/` | Build scaffolding from obs-plugintemplate |
@@ -67,7 +67,7 @@ Open an issue with the bug report template. Include:
   frame rate.
 - The filter's Detection settings.
 - Relevant lines from the OBS log (`Help → Log Files → View Current Log`).
-  The plugin logs under the `[fps-overlay]` prefix.
+  The plugin logs under the `[nrg-framerate]` prefix.
 
 ## Scope
 

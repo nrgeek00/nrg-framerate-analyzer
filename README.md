@@ -1,18 +1,18 @@
-# FPS Overlay for OBS Studio
+# NRG Framerate Analyzer for OBS Studio
 
 **A native OBS Studio video filter that measures the *real* frame rate of a video source and draws it on screen — no game hooks, no injected overlays, no vendor software.**
 
 ![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)
 ![OBS Studio](https://img.shields.io/badge/OBS%20Studio-33.0.3%2B-302E31.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
-![Version](https://img.shields.io/badge/version-0.9.3-informational.svg)
+![Version](https://img.shields.io/badge/version-0.9.5-informational.svg)
 
-FPS Overlay analyzes the pixels that actually arrive on a video source and derives the true frame cadence from them. That makes it work where conventional counters cannot: **consoles through a capture card**, retro hardware, NDI feeds, window captures, or any source whose frames are delivered rather than rendered by a game engine.
+NRG Framerate Analyzer analyzes the pixels that actually arrive on a video source and derives the true frame cadence from them. That makes it work where conventional counters cannot: **consoles through a capture card**, retro hardware, NDI feeds, window captures, or any source whose frames are delivered rather than rendered by a game engine.
 
 Because the measurement is based on frame *content*, a 30 fps game delivered inside a 60 Hz signal is correctly reported as 30 fps — duplicate frames are detected and excluded.
 
 <!-- Screenshot placeholder: add docs/images/preview.png and uncomment the line below.
-<p align="center"><img src="docs/images/preview.png" alt="FPS Overlay in OBS Studio" width="760"></p>
+<p align="center"><img src="docs/images/preview.png" alt="NRG Framerate Analyzer in OBS Studio" width="760"></p>
 -->
 
 ---
@@ -78,13 +78,13 @@ The filter processes the frames delivered by OBS; it does not hook into games or
 
 ## Installation
 
-1. Download `fps-overlay.dll` from the [Releases](../../releases) page.
+1. Download `nrg-framerate-analyzer.dll` from the [Releases](../../releases) page.
 2. Copy it into the OBS plugin directory:
    - Windows: `C:\Program Files\obs-studio\obs-plugins\64bit\`
    - macOS: `~/Library/Application Support/obs-studio/plugins/` (bundle layout)
    - Linux: `~/.config/obs-studio/plugins/`
 3. Restart OBS Studio.
-4. Right-click your video source → **Filters** → **+** → **FPS Overlay**.
+4. Right-click your video source → **Filters** → **+** → **NRG Framerate Analyzer**.
 
 > The plugin ships as a **video filter**. Apply it to the source you want to measure — typically the capture-card source, not the scene.
 
@@ -99,8 +99,8 @@ The project uses the [obs-plugintemplate](https://github.com/obsproject/obs-plug
 - Network access on the first configure — OBS sources and pre-built dependencies are downloaded automatically into `.deps/`
 
 ```bash
-git clone https://github.com/nrgeek00/fps-overlay.git
-cd fps-overlay
+git clone https://github.com/nrgeek00/nrg-framerate-analyzer.git
+cd nrg-framerate-analyzer
 
 # Windows
 cmake --preset windows-x64
@@ -115,7 +115,7 @@ cmake --preset ubuntu-x86_64
 cmake --build --preset ubuntu-x86_64
 ```
 
-The plugin binary is written to `build_x64/Release/fps-overlay.dll` (Windows) or the equivalent preset build directory.
+The plugin binary is written to `build_x64/Release/nrg-framerate-analyzer.dll` (Windows) or the equivalent preset build directory.
 
 Detailed notes, including the CI workflows and packaging, are in [docs/BUILDING.md](docs/BUILDING.md).
 

@@ -12,7 +12,7 @@ there is another question: **how many distinct frames actually arrived?**
 
 A capture card can deliver a 60 Hz signal that contains only 30 distinct frames
 per second — the card repeats each frame twice. A naive "frames per second"
-counter watching the signal would report 60. FPS Overlay instead compares frame
+counter watching the signal would report 60. NRG Framerate Analyzer instead compares frame
 *content*: repeated frames are recognized as duplicates and excluded from the
 measurement. The same logic covers interlaced/pulldown cadences, still images on
 a live feed, and any source where delivery rate and content rate differ.

@@ -1,4 +1,4 @@
-/* fps-overlay.cpp — OBS Studio 64-bit video filter plugin.
+/* nrg-framerate-analyzer.cpp — OBS Studio 64-bit video filter plugin.
  * M4: Qt-rendered FPS text overlay drawn in video_render via gs_texture.
  * v0.5.0: base-effect rendering (no more NULL-param effect spam) and
  * any-change detection (migration had a dead check: cfg_version lived in
@@ -38,6 +38,8 @@
  * v0.9.4: defaults updated to the tuned profile (Impact 20, sensitivity
  * 0.0005, 1 s update, 1800x150 fps graph, 900x150 ft graph, ft offset 180,
  * ft axis 100 ms, text bg 0%, fps bg 20%, offset X 10, chg/newdup hidden).
+ * v0.9.5: renamed to NRG Framerate Analyzer — plugin id `nrg_framerate_analyzer`,
+ * DLL/data folder `nrg-framerate-analyzer`, locale key NRGFramerateAnalyzer.Name.
  * All libobs + graphics symbols verified against OBS Studio 33.0.3 headers. */
 
 #include <obs-module.h>
@@ -62,12 +64,12 @@
 
 #include "frame-analyzer.hpp"
 
-#define FPS_OVERLAY_VERSION "0.9.4"
+#define NRG_FA_VERSION "0.9.5"
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE("fps-overlay", "en-US")
+OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
 
-struct fps_overlay_filter {
+struct nrg_fa_filter {
     obs_source_t *context = nullptr;
 
     fsx::FrameAnalyzer analyzer;
@@ -177,7 +179,7 @@ static inline void split_color(uint32_t c, int *r, int *g, int *b, int *a)
     *r = (int)(c & 0xFF);
 }
 
-static void fps_overlay_load_settings(fps_overlay_filter *f, obs_data_t *s)
+static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 {
     /* One-time migration of pre-0.5.1 settings. detect_v2 must NOT exist in
      * get_defaults, otherwise defaults-merge would fake the marker and this
@@ -185,7 +187,7 @@ static void fps_overlay_load_settings(fps_overlay_filter *f, obs_data_t *s)
      * classify every frame as duplicate and show fps=0.00. */
     if (obs_data_get_int(s, "detect_v2") != 1) {
         blog(LOG_INFO,
-             "[fps-overlay] migrating settings to v2 (any-change detection)");
+             "[nrg-framerate] migrating settings to v2 (any-change detection)");
         obs_data_set_double(s, "sensitivity", 0.05);
         obs_data_set_int(s, "pixel_threshold", 1);
         obs_data_set_int(s, "sample_step", 3);
@@ -198,7 +200,7 @@ static void fps_overlay_load_settings(fps_overlay_filter *f, obs_data_t *s)
      * luma delta. */
     if (obs_data_get_int(s, "detect_v3") != 1) {
         blog(LOG_INFO,
-             "[fps-overlay] tuning to v3 (proven 30/60 fps defaults)");
+             "[nrg-framerate] tuning to v3 (proven 30/60 fps defaults)");
         obs_data_set_double(s, "sensitivity", 0.05);
         obs_data_set_int(s, "pixel_threshold", 1);
         obs_data_set_int(s, "detect_v3", 1);
@@ -297,44 +299,44 @@ static void fps_overlay_load_settings(fps_overlay_filter *f, obs_data_t *s)
         f->ft_bg_opacity = 50;
 }
 
-static const char *fps_overlay_get_name(void *data)
+static const char *nrg_fa_get_name(void *data)
 {
     (void)data;
-    return obs_module_text("FPSOverlay.Name");
+    return obs_module_text("NRGFramerateAnalyzer.Name");
 }
 
-static void *fps_overlay_create(obs_data_t *settings, obs_source_t *source)
+static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 {
-    auto *f = new fps_overlay_filter();
+    auto *f = new nrg_fa_filter();
     f->context = source;
-    fps_overlay_load_settings(f, settings);
-    blog(LOG_INFO, "[fps-overlay] filter created on source '%s'",
+    nrg_fa_load_settings(f, settings);
+    blog(LOG_INFO, "[nrg-framerate] filter created on source '%s'",
          obs_source_get_name(f->context));
     return f;
 }
 
-static void fps_overlay_destroy(void *data)
+static void nrg_fa_destroy(void *data)
 {
-    auto *f = (fps_overlay_filter *)data;
+    auto *f = (nrg_fa_filter *)data;
     obs_enter_graphics();
     if (f->surf_text.tex) gs_texture_destroy(f->surf_text.tex);
     if (f->surf_fps.tex)  gs_texture_destroy(f->surf_fps.tex);
     if (f->surf_ft.tex)   gs_texture_destroy(f->surf_ft.tex);
     obs_leave_graphics();
     f->surf_text.tex = f->surf_fps.tex = f->surf_ft.tex = nullptr;
-    blog(LOG_INFO, "[fps-overlay] filter destroyed");
+    blog(LOG_INFO, "[nrg-framerate] filter destroyed");
     delete f;
 }
 
-static void fps_overlay_update(void *data, obs_data_t *settings)
+static void nrg_fa_update(void *data, obs_data_t *settings)
 {
-    auto *f = (fps_overlay_filter *)data;
+    auto *f = (nrg_fa_filter *)data;
 
     const uint32_t old_step = f->sample_step;
     const uint32_t old_pix = f->pixel_threshold;
     const uint32_t old_len = f->history_len;
     const uint32_t old_fps_len = f->fps_history_len;
-    fps_overlay_load_settings(f, settings);
+    nrg_fa_load_settings(f, settings);
     if (old_step != f->sample_step || old_pix != f->pixel_threshold)
         f->analyzer.reset();
     if (old_len != f->history_len || old_fps_len != f->fps_history_len) {
@@ -350,7 +352,7 @@ static void fps_overlay_update(void *data, obs_data_t *settings)
     }
 }
 
-static void fps_overlay_defaults(obs_data_t *s)
+static void nrg_fa_defaults(obs_data_t *s)
 {
     obs_data_set_default_double(s, "sensitivity", 0.0005);
     obs_data_set_default_int(s, "sample_step", 3);
@@ -402,7 +404,7 @@ static void fps_overlay_defaults(obs_data_t *s)
     obs_data_release(font);
 }
 
-static obs_properties_t *fps_overlay_properties(void *unused)
+static obs_properties_t *nrg_fa_properties(void *unused)
 {
     (void)unused;
     obs_properties_t *p = obs_properties_create();
@@ -560,9 +562,9 @@ static fsx::PixFmt map_format(enum video_format fmt)
 }
 
 static struct obs_source_frame *
-fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
+nrg_fa_filter_video(void *data, struct obs_source_frame *frame)
 {
-    auto *f = (struct fps_overlay_filter *)data;
+    auto *f = (struct nrg_fa_filter *)data;
 
     f->width = frame->width;
     f->height = frame->height;
@@ -571,7 +573,7 @@ fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
     if (fmt == fsx::PixFmt::Unknown) {
         if (f->first_frame)
             blog(LOG_WARNING,
-                 "[fps-overlay] unsupported video format %d: FPS not measured",
+                 "[nrg-framerate] unsupported video format %d: FPS not measured",
                  (int)frame->format);
         return frame;
     }
@@ -593,7 +595,7 @@ fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
         f->last_new_ts_ns = ts;
         f->first_ts_ns = ts;
         blog(LOG_INFO,
-             "[fps-overlay] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)",
+             "[nrg-framerate] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)",
              frame->width, frame->height, (int)frame->format, f->sample_step,
              f->sensitivity, f->pixel_threshold);
         return frame;
@@ -659,7 +661,7 @@ fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
         const double win_fps =
             secs > 0.0 ? (double)f->window_new / secs : 0.0;
         blog(LOG_INFO,
-             "[fps-overlay] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
+             "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
              "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
              "band=%.3f",
              win_fps, (unsigned long long)f->window_new,
@@ -680,7 +682,7 @@ fps_overlay_filter_video(void *data, struct obs_source_frame *frame)
 
 /* ---- overlay rendering (graphics thread only) ---- */
 
-static void fps_overlay_anchor(int W, int H, int ow, int oh, int position,
+static void nrg_fa_anchor(int W, int H, int ow, int oh, int position,
                                int off_x, int off_y, int *x, int *y)
 {
     switch (position) {
@@ -791,7 +793,7 @@ static void overlay_draw_graph(QPainter &p, const std::vector<double> &vals,
 }
 
 /* (Re)create or update the gs_texture backing one overlay surface. */
-static void surface_upload(fps_overlay_filter::surf_t *sf, const QImage &img)
+static void surface_upload(nrg_fa_filter::surf_t *sf, const QImage &img)
 {
     if (!sf->tex || sf->w != (uint32_t)img.width() ||
         sf->h != (uint32_t)img.height()) {
@@ -807,7 +809,7 @@ static void surface_upload(fps_overlay_filter::surf_t *sf, const QImage &img)
         gs_texture_set_image(sf->tex, img.bits(), img.bytesPerLine(), false);
 }
 
-static void fps_overlay_repaint(fps_overlay_filter *f)
+static void nrg_fa_repaint(nrg_fa_filter *f)
 {
     double fps;
     double ft;
@@ -957,15 +959,15 @@ static void fps_overlay_repaint(fps_overlay_filter *f)
 }
 
 /* Draw one prepared surface at its configured anchor. */
-static void draw_surface(fps_overlay_filter *f,
-                         fps_overlay_filter::surf_t *sf, int position,
+static void draw_surface(nrg_fa_filter *f,
+                         nrg_fa_filter::surf_t *sf, int position,
                          int off_x, int off_y)
 {
     if (!sf->tex || !f->draw_tech)
         return;
 
     int x = 0, y = 0;
-    fps_overlay_anchor((int)f->width, (int)f->height, (int)sf->w, (int)sf->h,
+    nrg_fa_anchor((int)f->width, (int)f->height, (int)sf->w, (int)sf->h,
                        position, off_x, off_y, &x, &y);
 
     gs_blend_state_push();
@@ -987,9 +989,9 @@ static void draw_surface(fps_overlay_filter *f,
  * Always renders with the OBS base effect (which has the "image" param), the
  * same pattern used by mask-filter.c — this eliminates the per-frame
  * "effect_setval_inline: invalid param" log spam caused by NULL effect params. */
-static void fps_overlay_video_render(void *data, gs_effect_t *effect)
+static void nrg_fa_video_render(void *data, gs_effect_t *effect)
 {
-    auto *f = (fps_overlay_filter *)data;
+    auto *f = (nrg_fa_filter *)data;
     (void)effect;
 
     obs_source_skip_video_filter(f->context);
@@ -1007,7 +1009,7 @@ static void fps_overlay_video_render(void *data, gs_effect_t *effect)
     if (!f->render_diag_done) {
         f->render_diag_done = true;
         blog(LOG_INFO,
-             "[fps-overlay] render init: effect=%p tech=%p image=%p (text "
+             "[nrg-framerate] render init: effect=%p tech=%p image=%p (text "
              "%ux%u)",
              (void *)def, (void *)f->draw_tech, (void *)f->draw_image,
              f->surf_text.w, f->surf_text.h);
@@ -1019,7 +1021,7 @@ static void fps_overlay_video_render(void *data, gs_effect_t *effect)
     /* repaint at ~30 Hz */
     const uint64_t now = os_gettime_ns();
     if (!f->surf_text.tex || now - f->last_overlay_ns >= 33000000ull) {
-        fps_overlay_repaint(f);
+        nrg_fa_repaint(f);
         f->last_overlay_ns = now;
     }
 
@@ -1038,21 +1040,21 @@ static void fps_overlay_video_render(void *data, gs_effect_t *effect)
 bool obs_module_load(void)
 {
     struct obs_source_info info = {0};
-    info.id = "fps_overlay";
+    info.id = "nrg_framerate_analyzer";
     info.type = OBS_SOURCE_TYPE_FILTER;
     info.output_flags = OBS_SOURCE_VIDEO;
-    info.get_name = fps_overlay_get_name;
-    info.create = fps_overlay_create;
-    info.destroy = fps_overlay_destroy;
-    info.update = fps_overlay_update;
-    info.get_defaults = fps_overlay_defaults;
-    info.get_properties = fps_overlay_properties;
-    info.filter_video = fps_overlay_filter_video;
-    info.video_render = fps_overlay_video_render;
+    info.get_name = nrg_fa_get_name;
+    info.create = nrg_fa_create;
+    info.destroy = nrg_fa_destroy;
+    info.update = nrg_fa_update;
+    info.get_defaults = nrg_fa_defaults;
+    info.get_properties = nrg_fa_properties;
+    info.filter_video = nrg_fa_filter_video;
+    info.video_render = nrg_fa_video_render;
 
     obs_register_source(&info);
 
-    blog(LOG_INFO, "[fps-overlay] plugin loaded (version %s)",
-         FPS_OVERLAY_VERSION);
+    blog(LOG_INFO, "[nrg-framerate] plugin loaded (version %s)",
+         NRG_FA_VERSION);
     return true;
 }

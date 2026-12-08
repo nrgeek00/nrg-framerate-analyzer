@@ -11,7 +11,7 @@ Only the latest released version receives fixes.
 
 ## Scope
 
-FPS Overlay is a local OBS Studio plugin. It does not open network sockets,
+NRG Framerate Analyzer is a local OBS Studio plugin. It does not open network sockets,
 spawn processes, load remote content or collect telemetry. Its attack surface is
 therefore limited to:
 
