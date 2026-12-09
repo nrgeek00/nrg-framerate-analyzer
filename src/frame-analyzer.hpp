@@ -151,7 +151,11 @@ public:
 		/* Motion-compensated tear analysis on the PREVIOUS frame (the
          * current frame is its temporal neighbour). The tear LINE is the
          * row of maximum within-frame vertical discontinuity: real tears
-         * are moving discontinuities, static UI lines are not. */
+         * are moving discontinuities, static UI lines are not.
+         * NOTE: the caller passes the tear pointers ONLY when tear
+         * detection is enabled, so this expensive pass (full row
+         * profiles + line scan, ~4-5 Mops at 4K60) is skipped entirely
+         * in the default configuration. */
 		if (have_prev_ && tear_gap && tear_changed && tear_line_row)
 			analyze_tear(prev_grid_, cur_grid_, gw, gh, *tear_gap, *tear_changed, *tear_line_row);
 		prev_grid_ = cur_grid_; /* roll: current becomes previous */

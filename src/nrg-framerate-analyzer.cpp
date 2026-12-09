@@ -59,13 +59,15 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <filesystem>
 #include <util/platform.h>
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.6"
+#define NRG_FA_VERSION "0.9.7"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
@@ -111,11 +113,23 @@ struct nrg_fa_filter {
 	int tear_dump_left = 20;          /* capped per session                 */
 	double last_tear_log = 0.0;       /* rate limit for pattern logging     */
 	int tear_dump_seq = 0;
-	std::vector<uint8_t> prev_full_; /* full luma of the previous frame    */
+
+	/* analysis cost tracking (logged with the per-second fps line) */
+	double proc_ms_accum = 0.0;
+	unsigned proc_ms_count = 0;
+
+	/* debug: frame-timing histogram (frame pacing diagnosis) */
+	bool timing_dump = false;  /* one-shot 5s arrival-time capture  */
+	bool timing_armed = false; /* capture in progress               */
+	uint64_t timing_last_arrive_ns = 0;
+	std::vector<double> timing_ms;           /* inter-arrival gaps (ms)           */
+	static const size_t timing_target = 300; /* 5 s at 60 fps               */
+	std::vector<uint8_t> prev_full_;         /* full luma of the previous frame    */
 	uint32_t prev_full_w_ = 0;
 	uint32_t prev_full_h_ = 0;
 
 	/* display toggles */
+	bool bypass_render = false; /* debug: pure pass-through (no GPU) */
 	bool show_fps_graph = true;
 	bool show_ft_graph = true;
 	bool show_win = true;
@@ -137,12 +151,15 @@ struct nrg_fa_filter {
 
 	/* video-thread state */
 	uint64_t last_new_ts_ns = 0;
+	uint64_t last_counted_ts_ns = 0; /* ts of the last fps-counted frame */
+	bool static_mode = false;        /* no content change for a while     */
 	uint64_t new_total = 0;
 	uint64_t dup_total = 0;
 	uint64_t tear_total = 0;
 	uint64_t window_start_ns = 0;
 	uint64_t window_new = 0;
 	uint64_t window_dup = 0;
+	uint64_t window_counted = 0; /* frames counted toward FPS this window */
 	uint64_t window_tears = 0;
 	bool first_frame = true;
 	uint64_t first_ts_ns = 0;
@@ -182,6 +199,18 @@ struct nrg_fa_filter {
 	uint32_t width = 1920;
 	uint32_t height = 1080;
 	uint64_t last_overlay_ns = 0;
+	uint64_t last_graph_ns = 0;
+
+	/* background repaint thread: QPainter work happens off the render
+     * thread so overlay painting never stalls the video pipeline */
+	std::thread repaint_thread;
+	std::atomic<bool> repaint_stop{false};
+	std::atomic<bool> repaint_dirty{false};
+	std::mutex repaint_mtx;
+	QImage repaint_text_img;
+	QImage repaint_fps_img;
+	QImage repaint_ft_img;
+	int overlay_fps = 30; /* overlay refresh rate (10/30/60)   */
 	gs_effect_t *draw_effect = nullptr;
 	gs_technique_t *draw_tech = nullptr;
 	gs_eparam_t *draw_image = nullptr;
@@ -259,6 +288,9 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 	f->tear_gap_drift = obs_data_get_double(s, "tear_gap_drift");
 	f->tear_dump = obs_data_get_bool(s, "tear_dump");
 	f->tear_dump_left = (int)obs_data_get_int(s, "tear_dump_limit");
+	f->timing_dump = obs_data_get_bool(s, "timing_dump");
+	f->overlay_fps = (int)obs_data_get_int(s, "overlay_fps");
+	f->bypass_render = obs_data_get_bool(s, "bypass_render");
 	f->show_fps_graph = obs_data_get_bool(s, "show_fps_graph");
 	f->show_ft_graph = obs_data_get_bool(s, "show_ft_graph");
 	f->show_win = obs_data_get_bool(s, "show_win");
@@ -297,6 +329,14 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 		f->ft_graph_w = 900;
 	if (f->ft_graph_h < 24)
 		f->ft_graph_h = 150;
+	/* Graph surfaces are repainted on the OBS render thread; oversized
+     * surfaces (e.g. 3500 px wide) stall the whole video pipeline and show
+     * up as preview/recording stutter. Clamp to sane bounds: a 120-sample
+     * history never needs more than a few px per sample. */
+	f->fps_graph_w = std::min(f->fps_graph_w, 1280u);
+	f->fps_graph_h = std::min(f->fps_graph_h, 180u);
+	f->ft_graph_w = std::min(f->ft_graph_w, 1280u);
+	f->ft_graph_h = std::min(f->ft_graph_h, 180u);
 	if (f->fps_axis_max < 10.0)
 		f->fps_axis_max = 60.0;
 	if (f->fps_vgrid_step != 0 && f->fps_vgrid_step != 30 && f->fps_vgrid_step != 60)
@@ -329,11 +369,37 @@ static const char *nrg_fa_get_name(void *data)
 	return obs_module_text("NRGFramerateAnalyzer.Name");
 }
 
+static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs);
+
+/* Background overlay repaint loop: all QPainter work happens here, off
+ * the OBS render thread, so large graph surfaces cannot stall the video
+ * pipeline (the root cause of the preview/recording stutter). Refresh
+ * rate is configurable (10/30/60 fps); the render thread just uploads
+ * the finished QImages. */
+static void nrg_fa_repaint_loop(nrg_fa_filter *f)
+{
+	for (;;) {
+		int hz = f->overlay_fps;
+		if (hz != 60 && hz != 30)
+			hz = 10;
+		std::this_thread::sleep_for(std::chrono::milliseconds(1000 / hz));
+		if (f->repaint_stop.load())
+			break;
+		{
+			std::lock_guard<std::mutex> lk(f->repaint_mtx);
+			nrg_fa_repaint(f, true);
+		}
+		f->repaint_dirty.store(true);
+	}
+}
+
 static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *f = new nrg_fa_filter();
 	f->context = source;
 	nrg_fa_load_settings(f, settings);
+	f->repaint_stop.store(false);
+	f->repaint_thread = std::thread(nrg_fa_repaint_loop, f);
 	blog(LOG_INFO, "[nrg-framerate] filter created on source '%s'", obs_source_get_name(f->context));
 	return f;
 }
@@ -341,6 +407,9 @@ static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 static void nrg_fa_destroy(void *data)
 {
 	auto *f = (nrg_fa_filter *)data;
+	f->repaint_stop.store(true);
+	if (f->repaint_thread.joinable())
+		f->repaint_thread.join();
 	obs_enter_graphics();
 	if (f->surf_text.tex)
 		gs_texture_destroy(f->surf_text.tex);
@@ -418,6 +487,9 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "tear_gap_drift", 2.0);
 	obs_data_set_default_bool(s, "tear_dump", false);
 	obs_data_set_default_int(s, "tear_dump_limit", 20);
+	obs_data_set_default_bool(s, "timing_dump", false);
+	obs_data_set_default_int(s, "overlay_fps", 30);
+	obs_data_set_default_bool(s, "bypass_render", false);
 	obs_data_set_default_bool(s, "show_fps_graph", true);
 	obs_data_set_default_bool(s, "show_ft_graph", true);
 	obs_data_set_default_bool(s, "show_win", true);
@@ -555,6 +627,18 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	obs_properties_add_int(g_tear, "tear_dump_limit", "Tear dump limit per session (0=off)", 0, 100, 5);
 	obs_properties_add_group(p, "grp_tear", "Tearing (BETA)", OBS_GROUP_NORMAL, g_tear);
 
+	/* debug: frame-timing histogram for frame-pacing diagnosis */
+	obs_properties_t *g_timing = obs_properties_create();
+	obs_properties_add_bool(g_timing, "bypass_render",
+				"Debug: bypass overlay render (pure "
+				"pass-through, no GPU work per frame)");
+	obs_properties_add_bool(g_timing, "timing_dump",
+				"Debug: frame timing histogram (one-shot, "
+				"~5 s of arrivals, log line with gap buckets)");
+	obs_properties_add_group(p, "grp_timing", "Frame timing (debug)", OBS_GROUP_NORMAL, g_timing);
+
+	obs_properties_add_int(p, "overlay_fps", "Overlay refresh rate (fps)", 10, 60, 10);
+
 	return p;
 }
 
@@ -622,11 +706,75 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 	double tear_gap = 0.0;
 	double tear_chg = 0.0;
 	int tear_line = -1;
+	/* Pass the tear pointers ONLY when detection is enabled: the tear pass
+     * (row profiles + line scan) costs ~4-5 Mops per 4K frame and must not
+     * run on the OBS video thread in the default (tear off) config. */
+	const uint64_t t0 = (uint64_t)os_gettime_ns();
 	f->analyzer.process(frame->data, frame->linesize, fmt, frame->width, frame->height, f->sample_step,
 			    f->pixel_threshold, f->sensitivity, &is_new, &changed_ratio, &mean_diff, &band_frac,
-			    &tear_gap, &tear_chg, &tear_line);
+			    f->tear_detect ? &tear_gap : nullptr, f->tear_detect ? &tear_chg : nullptr,
+			    f->tear_detect ? &tear_line : nullptr);
+	const double proc_ms = (double)((uint64_t)os_gettime_ns() - t0) / 1000000.0;
+	f->proc_ms_accum += proc_ms;
+	f->proc_ms_count++;
 
 	const uint64_t ts = frame->timestamp;
+
+	/* Debug frame-timing: record OBS arrival times (os_gettime_ns, NOT the
+     * device timestamp) so we can see the real delivery pattern. After
+     * `timing_target` samples, log a histogram of inter-arrival gaps and
+     * disarm. This reveals bursty delivery (e.g. 2x8 ms + 25 ms gap) that
+     * average frametime hides but the eye sees as stutter. */
+	if (f->timing_dump && !f->timing_armed) {
+		f->timing_armed = true;
+		f->timing_last_arrive_ns = 0;
+		f->timing_ms.clear();
+		blog(LOG_INFO, "[nrg-framerate] timing capture armed (5 s)");
+	}
+	if (f->timing_armed) {
+		const uint64_t now_ns = (uint64_t)os_gettime_ns();
+		if (f->timing_last_arrive_ns != 0) {
+			const double gap_ms = (double)(now_ns - f->timing_last_arrive_ns) / 1000000.0;
+			f->timing_ms.push_back(gap_ms);
+		}
+		f->timing_last_arrive_ns = now_ns;
+		if (f->timing_ms.size() >= f->timing_target) {
+			/* histogram: 1 ms buckets from 0..39, plus overflow at 40 */
+			unsigned hist[41] = {0};
+			unsigned overflow = 0;
+			double sum = 0.0, mn = 1e9, mx = 0.0;
+			for (double g : f->timing_ms) {
+				sum += g;
+				if (g < mn)
+					mn = g;
+				if (g > mx)
+					mx = g;
+				int b = (int)(g + 0.5);
+				if (b < 0)
+					b = 0;
+				if (b >= 40) {
+					overflow++;
+					b = 40;
+				}
+				hist[b]++;
+			}
+			const double mean = sum / (double)f->timing_ms.size();
+			std::string h;
+			for (int i = 0; i <= 38; i += 2) {
+				if (hist[i] || hist[i + 1])
+					h += std::to_string(i) + "-" + std::to_string(i + 1) +
+					     "ms:" + std::to_string(hist[i] + hist[i + 1]) + " ";
+			}
+			if (hist[40])
+				h += "40+ms:" + std::to_string(hist[40]) + " ";
+			blog(LOG_INFO,
+			     "[nrg-framerate] timing n=%zu mean=%.2fms min=%.2f "
+			     "max=%.2f ovf=%u | %s",
+			     f->timing_ms.size(), mean, mn, mx, overflow, h.c_str());
+			f->timing_armed = false;
+			f->timing_dump = false;
+		}
+	}
 
 	if (f->first_frame) {
 		f->first_frame = false;
@@ -722,14 +870,40 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 		f->window_tears++;
 	}
 
+	/* FPS counting: count a frame when its CONTENT is new (a 30 fps game
+     * delivered as 60 with frame doubling then reads 30), but on a mostly
+     * static scene (no new frame for >50 ms) fall back to the arrival
+     * cadence so a steady 60 fps source with an idle image still reads
+     * ~60 instead of ~10. new/dup remain as informational counters. */
+	bool counted = false;
 	if (is_new || tear_like) {
-		if (f->last_new_ts_ns != 0 && ts > f->last_new_ts_ns) {
-			f->last_frametime_ms = (double)(ts - f->last_new_ts_ns) / 1000000.0;
+		/* real content change: count this frame, leave static mode */
+		f->static_mode = false;
+		counted = true;
+		if (f->last_counted_ts_ns != 0 && ts > f->last_counted_ts_ns) {
+			f->last_frametime_ms = (double)(ts - f->last_counted_ts_ns) / 1000000.0;
 			const double inst = f->last_frametime_ms > 0.0 ? 1000.0 / f->last_frametime_ms : 0.0;
 			f->ema_fps = f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
+			f->last_ft_hist = f->last_frametime_ms;
 		}
-		f->last_new_ts_ns = ts;
+		f->last_counted_ts_ns = ts;
+	} else if (f->static_mode || (f->last_counted_ts_ns != 0 && ts - f->last_counted_ts_ns > 50000000ull)) {
+		/* static scene: no content change for a while. Once entered,
+         * count EVERY arrival (frame-doubled 30 fps has new frames every
+         * 33 ms so it never reaches this mode; a truly static 60 fps
+         * source reads 60 instead of the ~20 from the 50 ms re-arm). */
+		f->static_mode = true;
+		counted = true;
+		f->last_frametime_ms = (double)(ts - f->last_counted_ts_ns) / 1000000.0;
+		const double inst = f->last_frametime_ms > 0.0 ? 1000.0 / f->last_frametime_ms : 0.0;
+		f->ema_fps = f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
 		f->last_ft_hist = f->last_frametime_ms;
+		f->last_counted_ts_ns = ts;
+	}
+	if (counted)
+		f->window_counted++;
+
+	if (is_new || tear_like) {
 		f->new_total++;
 		f->window_new++;
 	} else {
@@ -749,7 +923,7 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 		f->pub_chg = changed_ratio;
 		const double elapsed_s = ts > f->window_start_ns ? (double)(ts - f->window_start_ns) / 1000000000.0
 								 : 0.0;
-		f->pub_win_fps = elapsed_s > 0.0 ? (double)f->window_new / elapsed_s : 0.0;
+		f->pub_win_fps = elapsed_s > 0.0 ? (double)f->window_counted / elapsed_s : 0.0;
 
 		f->fps_hist.push_back(f->ema_fps);
 		f->ft_hist.push_back(f->last_ft_hist);
@@ -772,19 +946,23 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 	const uint64_t interval_ns = (uint64_t)f->update_interval * 1000000000ull;
 	if (ts - f->window_start_ns >= interval_ns) {
 		const double secs = (double)(ts - f->window_start_ns) / 1000000000.0;
-		const double win_fps = secs > 0.0 ? (double)f->window_new / secs : 0.0;
+		const double win_fps = secs > 0.0 ? (double)f->window_counted / secs : 0.0;
+		const double proc_avg_ms = f->proc_ms_count ? f->proc_ms_accum / (double)f->proc_ms_count : 0.0;
 		blog(LOG_INFO,
 		     "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
 		     "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
-		     "band=%.3f gap=%.3f",
+		     "band=%.3f gap=%.3f | proc=%.3fms",
 		     win_fps, (unsigned long long)f->window_new, (unsigned long long)f->window_dup,
 		     (unsigned long long)f->window_tears, f->last_frametime_ms, (unsigned long long)f->new_total,
 		     (unsigned long long)f->dup_total, (unsigned long long)f->tear_total, changed_ratio * 100.0,
-		     band_frac, tear_gap);
+		     band_frac, tear_gap, proc_avg_ms);
 		f->window_start_ns = ts;
 		f->window_new = 0;
 		f->window_dup = 0;
 		f->window_tears = 0;
+		f->window_counted = 0;
+		f->proc_ms_accum = 0.0;
+		f->proc_ms_count = 0;
 	}
 
 	return frame;
@@ -947,7 +1125,11 @@ static void surface_upload(nrg_fa_filter::surf_t *sf, const QImage &img)
 		gs_texture_set_image(sf->tex, img.bits(), img.bytesPerLine(), false);
 }
 
-static void nrg_fa_repaint(nrg_fa_filter *f)
+/* Repaint the overlay surfaces. `with_graphs` selects whether the heavy
+ * graph surfaces are repainted too; the text surface is always repainted.
+ * Graph repaint is throttled separately (much slower) because QPainter on
+ * the render thread stalls the whole video pipeline. */
+static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 {
 	double fps;
 	double ft;
@@ -1042,11 +1224,11 @@ static void nrg_fa_repaint(nrg_fa_filter *f)
 		}
 		painter.end();
 
-		surface_upload(&f->surf_text, img);
+		f->repaint_text_img = std::move(img);
 	}
 
 	/* ---- graph surfaces (fps and frametime are separate) ---- */
-	{
+	if (with_graphs) {
 		if (f->show_fps_graph) {
 			const int gw = (int)f->fps_graph_w;
 			const int gh = (int)f->fps_graph_h;
@@ -1066,7 +1248,7 @@ static void nrg_fa_repaint(nrg_fa_filter *f)
 					   f->bg_color, f->fps_axis_max, 3, "FPS", sfont, f->text_color, 0,
 					   f->fps_vgrid_step);
 			painter.end();
-			surface_upload(&f->surf_fps, img);
+			f->repaint_fps_img = std::move(img);
 		}
 
 		if (f->show_ft_graph) {
@@ -1087,7 +1269,7 @@ static void nrg_fa_repaint(nrg_fa_filter *f)
 			overlay_draw_graph(painter2, ft_hist, tear_hist, 0, 0, gw, gh, f->ft_graph_color, f->bg_color,
 					   f->ft_axis_max, 3, "Frame time (ms)", sfont, f->text_color, 2, 0);
 			painter2.end();
-			surface_upload(&f->surf_ft, img2);
+			f->repaint_ft_img = std::move(img2);
 		}
 	}
 }
@@ -1126,7 +1308,19 @@ static void nrg_fa_video_render(void *data, gs_effect_t *effect)
 	(void)effect;
 
 	obs_source_skip_video_filter(f->context);
-	if (!obs_source_process_filter_begin(f->context, GS_RGBA, OBS_NO_DIRECT_RENDERING))
+	if (f->bypass_render) {
+		/* Debug: pure pass-through. The full 4K texrender+blit pass per
+         * frame is the heaviest GPU work this filter does; skipping it
+         * isolates CPU analysis cost (filter_video) from GPU render cost. */
+		return;
+	}
+	/* ALLOW direct rendering: this filter only composites an overlay on
+     * top of the source, it does not modify the image, so the source can
+     * be drawn straight into the current render target. OBS falls back to
+     * an intermediate texrender automatically when the pipeline requires
+     * it (e.g. async sources). This removes a full 4K texture pass per
+     * frame that was causing preview/recording stutter. */
+	if (!obs_source_process_filter_begin(f->context, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING))
 		return;
 
 	gs_effect_t *def = f->draw_effect;
@@ -1146,11 +1340,17 @@ static void nrg_fa_video_render(void *data, gs_effect_t *effect)
 
 	obs_source_process_filter_tech_end(f->context, def, f->width, f->height, "Draw");
 
-	/* repaint at ~30 Hz */
-	const uint64_t now = os_gettime_ns();
-	if (!f->surf_text.tex || now - f->last_overlay_ns >= 33000000ull) {
-		nrg_fa_repaint(f);
-		f->last_overlay_ns = now;
+	/* Upload any freshly painted surfaces produced by the background
+     * repaint thread (QPainter never runs on the render thread, so the
+     * overlay cannot stall the video pipeline). */
+	if (f->repaint_dirty.exchange(false)) {
+		std::lock_guard<std::mutex> lk(f->repaint_mtx);
+		if (!f->repaint_text_img.isNull())
+			surface_upload(&f->surf_text, f->repaint_text_img);
+		if (!f->repaint_fps_img.isNull())
+			surface_upload(&f->surf_fps, f->repaint_fps_img);
+		if (!f->repaint_ft_img.isNull())
+			surface_upload(&f->surf_ft, f->repaint_ft_img);
 	}
 
 	draw_surface(f, &f->surf_text, f->position, f->offset_x, f->offset_y);

@@ -5,6 +5,35 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.7] — 2026-12-09
+
+### Fixed
+
+- **Preview/recording stutter caused by the overlay**: the QPainter overlay
+  was repainted on the OBS render thread; oversized graph surfaces (up to
+  3500 px wide) stalled the whole video pipeline. Overlay painting now
+  runs on a dedicated background thread and the render thread only
+  uploads the finished bitmaps (`OBS_ALLOW_DIRECT_RENDERING` is used for
+  the source pass, removing a full-resolution intermediate texture per
+  frame).
+- **FPS readout on mostly static scenes**: FPS was counted from
+  content-changed frames only, so a steady 60 fps source with an idle
+  image read ~10. Counting now uses content-new frames with a static
+  fallback: after 50 ms without content change, every arriving frame is
+  counted (a truly static 60 fps source reads 60). Frame-doubled 30 fps
+  games still read 30 because their new frames arrive every 33 ms.
+- **Tear analysis running when disabled**: the tear pass (row profiles +
+  line scan, ~4-5 Mops per 4K frame) now runs only when tear detection is
+  enabled.
+
+### Added
+
+- `Overlay refresh rate (fps)` setting: 10/30/60, default 30.
+- `proc=` column in the per-second log: average analysis cost in ms.
+- Debug frame-timing histogram (one-shot ~5 s of arrival gaps) and debug
+  bypass-render toggle under **Frame timing (debug)**.
+- Graph surface sizes are clamped to sane bounds (1280x180 max).
+
 ## [0.9.6] — 2026-12-09
 
 ### Added
