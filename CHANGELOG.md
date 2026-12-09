@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Signal preset` in Detection: one click applies tuned detection values
   for a signal family — **Modern / progressive (PS5-class)** (sensitivity
   0.0005, pixel threshold 5, step 32) or **Retro / interlaced
-  (PS3-class)** (sensitivity 0.0002, pixel threshold 24, step 3).
+  (PS3-class)** (sensitivity 0.0002, pixel threshold 40, step 3).
   Values are console-verified against an on-console FPS counter (Akari
   on PS3: 11-30 fps games read correctly). Manually editing a slider
   switches the preset back to Custom.

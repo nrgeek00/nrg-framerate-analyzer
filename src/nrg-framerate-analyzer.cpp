@@ -137,11 +137,11 @@ struct nrg_fa_filter {
 	bool show_newdup = false;
 
 	/* overlay settings */
-	std::string font_face = "Impact"; /* FPS stats text                */
+	std::string font_face = "Impact";      /* FPS stats text                */
 	int font_size = 20;
-	uint32_t font_flags = 0;     /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
-	std::string graph_font_face; /* graph captions (own font)       */
-	int graph_font_size = 0;     /* 0 = derive from font_size * 3/4 */
+	uint32_t font_flags = 0;          /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
+	std::string graph_font_face;      /* graph captions (own font)       */
+	int graph_font_size = 0;          /* 0 = derive from font_size * 3/4 */
 	uint32_t graph_font_flags = 0;
 	uint32_t text_color = 0xFFFFFFFF; /* 0xAABBGGRR */
 	uint32_t bg_color = 0xFF000000;   /* RGB only; alpha comes from opacity */
@@ -527,7 +527,7 @@ enum signal_preset_e {
 
 /* User-verified per family (Akari ground truth on PS3):
  * - modern/progressive: sensitivity 0.0005, pixel_threshold 5, sample_step 32
- * - retro/interlaced:   sensitivity 0.0002, pixel_threshold 24, sample_step 3
+ * - retro/interlaced:   sensitivity 0.0002, pixel_threshold 40, sample_step 3
  * NOTE: do NOT call obs_properties_apply_settings here — it re-triggers the
  * property view refresh and this callback, growing the stack until OBS
  * crashes. Just write the values into the settings object; they are saved
@@ -543,7 +543,9 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 		obs_data_set_int(settings, "sample_step", 32);
 	} else if (preset == SIG_PRESET_RETRO) {
 		obs_data_set_double(settings, "sensitivity", 0.0002);
-		obs_data_set_int(settings, "pixel_threshold", 24);
+		/* 40: bright combat scenes (God of War) add large luma deltas
+         * per field that a lower pixel threshold mistook for new frames */
+		obs_data_set_int(settings, "pixel_threshold", 40);
 		obs_data_set_int(settings, "sample_step", 3);
 	}
 	return true;
@@ -565,18 +567,19 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 
 	/* --- Detection --- */
 	obs_properties_t *g_det = obs_properties_create();
-	obs_property_t *preset = obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
-							 OBS_COMBO_FORMAT_INT);
+	obs_property_t *preset =
+		obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
+					OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
 	obs_property_list_add_int(preset, "Modern / progressive (PS5-class)", SIG_PRESET_MODERN);
 	obs_property_list_add_int(preset, "Retro / interlaced (PS3-class)", SIG_PRESET_RETRO);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
 	/* Capped at 5%: higher values would classify almost everything as a
      * duplicate and brick the reading (the old range went up to 500%). */
-	obs_property_t *sens = obs_properties_add_float_slider(
-		g_det, "sensitivity", "Detection threshold (fraction of changed samples)", 0.0, 0.05, 0.0001);
-	obs_property_t *pix =
-		obs_properties_add_int_slider(g_det, "pixel_threshold", "Pixel threshold (luma)", 1, 64, 1);
+	obs_property_t *sens =
+		obs_properties_add_float_slider(g_det, "sensitivity",
+						"Detection threshold (fraction of changed samples)", 0.0, 0.05, 0.0001);
+	obs_property_t *pix = obs_properties_add_int_slider(g_det, "pixel_threshold", "Pixel threshold (luma)", 1, 64, 1);
 	obs_property_t *step = obs_properties_add_int_slider(g_det, "sample_step", "Sampling step (px)", 1, 32, 1);
 	obs_property_set_modified_callback(sens, nrg_fa_detect_modified);
 	obs_property_set_modified_callback(pix, nrg_fa_detect_modified);
@@ -1227,7 +1230,8 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 	/* Graph captions use their own font when configured; empty face or
      * zero size falls back to a 3/4-scale copy of the FPS stats font. */
 	const std::string &gface = f->graph_font_face.empty() ? f->font_face : f->graph_font_face;
-	const int gsize = f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
+	const int gsize =
+		f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
 	const uint32_t gflags = f->graph_font_size > 0 ? f->graph_font_flags : f->font_flags;
 	QFont sfont(QString::fromStdString(gface), gsize);
 	sfont.setBold((gflags & OBS_FONT_BOLD) != 0);
