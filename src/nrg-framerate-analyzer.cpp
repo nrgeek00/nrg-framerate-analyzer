@@ -520,9 +520,10 @@ static void nrg_fa_defaults(obs_data_t *s)
 
 /* Signal presets: apply tuned detection values for a signal family. */
 enum signal_preset_e {
-	SIG_PRESET_CUSTOM = 0, /* no-op: keep the individual sliders */
-	SIG_PRESET_MODERN = 1, /* PS5-class: clean progressive HDMI     */
-	SIG_PRESET_RETRO = 2,  /* PS3-class: interlaced legacy signal   */
+	SIG_PRESET_CUSTOM = 0,   /* no-op: keep the individual sliders */
+	SIG_PRESET_MODERN = 1,   /* PS5-class: clean progressive HDMI   */
+	SIG_PRESET_RETRO = 2,    /* PS3-class: interlaced legacy signal */
+	SIG_PRESET_RETRO_DARK = 3, /* PS3-class: very dark scenes        */
 };
 
 /* User-verified per family (Akari ground truth on PS3):
@@ -546,6 +547,13 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 		/* 40: bright combat scenes (God of War) add large luma deltas
          * per field that a lower pixel threshold mistook for new frames */
 		obs_data_set_int(settings, "pixel_threshold", 40);
+		obs_data_set_int(settings, "sample_step", 3);
+	} else if (preset == SIG_PRESET_RETRO_DARK) {
+		obs_data_set_double(settings, "sensitivity", 0.0002);
+		/* Dark scenes compress luma near zero, so a 40 threshold rejects
+         * all real motion (reads ~1 fps while the console draws 19);
+         * carrier noise is also small in dark areas, so 12 works. */
+		obs_data_set_int(settings, "pixel_threshold", 12);
 		obs_data_set_int(settings, "sample_step", 3);
 	}
 	return true;
@@ -573,14 +581,37 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
 	obs_property_list_add_int(preset, "Modern / progressive (PS5-class)", SIG_PRESET_MODERN);
 	obs_property_list_add_int(preset, "Retro / interlaced (PS3-class)", SIG_PRESET_RETRO);
+	obs_property_list_add_int(preset, "Retro / dark scenes (PS3-class)", SIG_PRESET_RETRO_DARK);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
-	/* Capped at 5%: higher values would classify almost everything as a
-     * duplicate and brick the reading (the old range went up to 500%). */
-	obs_property_t *sens =
-		obs_properties_add_float_slider(g_det, "sensitivity",
-						"Detection threshold (fraction of changed samples)", 0.0, 0.05, 0.0001);
-	obs_property_t *pix = obs_properties_add_int_slider(g_det, "pixel_threshold", "Pixel threshold (luma)", 1, 64, 1);
-	obs_property_t *step = obs_properties_add_int_slider(g_det, "sample_step", "Sampling step (px)", 1, 32, 1);
+	/* Sensitivity was a 0..0.05 slider: too fine to drag (0.00025 per px,
+     * looks dead). A combo with the useful fractions (preset values and
+     * user-tested ones included) is clickable and unambiguous. Values at
+     * or above 5% would classify almost everything as a duplicate. */
+	obs_property_t *sens = obs_properties_add_list(g_det, "sensitivity",
+						       "Detection threshold (fraction of changed samples)",
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_FLOAT);
+	obs_property_list_add_float(sens, "0.0001", 0.0001f);
+	obs_property_list_add_float(sens, "0.0002 (retro presets)", 0.0002f);
+	obs_property_list_add_float(sens, "0.0005 (modern preset)", 0.0005f);
+	obs_property_list_add_float(sens, "0.001", 0.001f);
+	obs_property_list_add_float(sens, "0.002", 0.002f);
+	obs_property_list_add_float(sens, "0.0045", 0.0045f);
+	obs_property_list_add_float(sens, "0.005", 0.005f);
+	obs_property_list_add_float(sens, "0.01", 0.01f);
+	obs_property_list_add_float(sens, "0.02", 0.02f);
+	obs_property_list_add_float(sens, "0.05", 0.05f);
+	/* Int sliders only step by one drag on some Windows scaling setups,
+     * which makes a 1..64 range unusable by mouse — combos instead. */
+	obs_property_t *pix = obs_properties_add_list(g_det, "pixel_threshold", "Pixel threshold (luma)",
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	const int pix_vals[] = {1, 2, 4, 5, 8, 12, 16, 24, 32, 40, 48, 64};
+	for (int v : pix_vals)
+		obs_property_list_add_int(pix, std::to_string(v).c_str(), v);
+	obs_property_t *step = obs_properties_add_list(g_det, "sample_step", "Sampling step (px)",
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	const int step_vals[] = {1, 2, 3, 4, 8, 16, 32};
+	for (int v : step_vals)
+		obs_property_list_add_int(step, std::to_string(v).c_str(), v);
 	obs_property_set_modified_callback(sens, nrg_fa_detect_modified);
 	obs_property_set_modified_callback(pix, nrg_fa_detect_modified);
 	obs_property_set_modified_callback(step, nrg_fa_detect_modified);
