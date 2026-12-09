@@ -5,6 +5,32 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.6] — 2026-12-09
+
+### Added
+
+- **Motion-compensated screen-tear detection (BETA, opt-in)** in
+  `FrameAnalyzer`. The previous narrow-band frame-diff heuristic was
+  blind to tears during camera motion (the whole frame changes,
+  `band=1.0`). The new detector aligns consecutive captured frames by
+  their dominant vertical shift and looks for the tear signature: two
+  change regions separated by a near-zero band, confirmed by a moving
+  within-frame discontinuity. **Note:** capture-card feeds are frame
+  buffered, so screen tears are mostly invisible to it; on vsync-locked
+  sources there are none at all, and scene artifacts (static UI lines,
+  parallax, moving objects) can be mistaken for tears. Off by default.
+- **Tear markers on the graphs**: FPS and frametime graphs draw a red
+  vertical line at every sample flagged as a tear.
+- New settings: `Tear min change (fraction of rows)` and
+  `Tear shared-band gap (fraction)`.
+
+### Changed
+
+- Tear frames are now counted as NEW frames (RTSS-style), so fps and
+  frametime stay correct during tearing instead of undercounting.
+- Tear detection is **disabled by default** (experimental/BETA).
+- Overlay FPS readouts now show **two decimals** (e.g. `FPS 59.94`, `win 59.94 | 16.67 ms`).
+
 ## [0.9.5] — 2026-12-08
 
 ### Changed
