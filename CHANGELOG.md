@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.7] — 2026-12-09
 
+### Added
+
+- `Signal preset` in Detection: one click applies tuned detection values
+  for a signal family — **Modern / progressive (PS5-class)** (sensitivity
+  0.0005, pixel threshold 5, step 32) or **Retro / interlaced
+  (PS3-class)** (sensitivity 0.0002, pixel threshold 24, step 3).
+  Values are console-verified against an on-console FPS counter (Akari
+  on PS3: 11-30 fps games read correctly). Manually editing a slider
+  switches the preset back to Custom.
+- Separate graph font (`Graph caption font`) independent of the FPS
+  stats text font; empty stays derived from the stats font (3/4 size).
+- `Overlay refresh rate` setting (10/30/60 fps, default 30).
+- `proc=` column in the per-second log: average analysis cost in ms.
+- Debug frame-timing histogram (one-shot ~5 s of arrival gaps) and debug
+  bypass-render toggle under **Frame timing (debug)**.
+
+### Changed
+
+- **FPS readout holds the last real measured rate on static scenes**
+  instead of counting arrivals: a frame-doubled 30 fps console read 60
+  on a paused frame while the console's own counter said 30. Now motion
+  reads the true rate and a paused frame holds it.
+- Overlay main FPS shows the 1 s window rate, not the EMA (EMA
+  converged too slowly on wildly varying console framerates and kept
+  showing inflated values). The log line also reports `ema=` for
+  comparison.
+- Graph surface sizes are clamped to sane bounds (1280x180 max).
+- Tear analysis now runs only when tear detection is enabled (~4-5 Mops
+  per 4K frame saved in the default config).
+
 ### Fixed
 
 - **Preview/recording stutter caused by the overlay**: the QPainter overlay
@@ -16,23 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uploads the finished bitmaps (`OBS_ALLOW_DIRECT_RENDERING` is used for
   the source pass, removing a full-resolution intermediate texture per
   frame).
-- **FPS readout on mostly static scenes**: FPS was counted from
-  content-changed frames only, so a steady 60 fps source with an idle
-  image read ~10. Counting now uses content-new frames with a static
-  fallback: after 50 ms without content change, every arriving frame is
-  counted (a truly static 60 fps source reads 60). Frame-doubled 30 fps
-  games still read 30 because their new frames arrive every 33 ms.
-- **Tear analysis running when disabled**: the tear pass (row profiles +
-  line scan, ~4-5 Mops per 4K frame) now runs only when tear detection is
-  enabled.
-
-### Added
-
-- `Overlay refresh rate (fps)` setting: 10/30/60, default 30.
-- `proc=` column in the per-second log: average analysis cost in ms.
-- Debug frame-timing histogram (one-shot ~5 s of arrival gaps) and debug
-  bypass-render toggle under **Frame timing (debug)**.
-- Graph surface sizes are clamped to sane bounds (1280x180 max).
+- FPS=0 forever when the source is static from the first frame (the
+  static-mode arm required a previously counted frame).
+- Filter properties dialog crash (properties apply callback re-entering
+  the property view).
 
 ## [0.9.6] — 2026-12-09
 

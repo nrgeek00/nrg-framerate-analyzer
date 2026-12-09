@@ -137,9 +137,12 @@ struct nrg_fa_filter {
 	bool show_newdup = false;
 
 	/* overlay settings */
-	std::string font_face = "Impact";
+	std::string font_face = "Impact"; /* FPS stats text                */
 	int font_size = 20;
-	uint32_t font_flags = 0;          /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
+	uint32_t font_flags = 0;     /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
+	std::string graph_font_face; /* graph captions (own font)       */
+	int graph_font_size = 0;     /* 0 = derive from font_size * 3/4 */
+	uint32_t graph_font_flags = 0;
 	uint32_t text_color = 0xFFFFFFFF; /* 0xAABBGGRR */
 	uint32_t bg_color = 0xFF000000;   /* RGB only; alpha comes from opacity */
 	int text_bg_opacity = 0;          /* 0..100 */
@@ -153,6 +156,7 @@ struct nrg_fa_filter {
 	uint64_t last_new_ts_ns = 0;
 	uint64_t last_counted_ts_ns = 0; /* ts of the last fps-counted frame */
 	bool static_mode = false;        /* no content change for a while     */
+	double hold_win_fps = 0.0;       /* last real fps (held while static)  */
 	uint64_t new_total = 0;
 	uint64_t dup_total = 0;
 	uint64_t tear_total = 0;
@@ -303,6 +307,13 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 		f->font_size = (int)obs_data_get_int(font, "size");
 		f->font_flags = (uint32_t)obs_data_get_int(font, "flags");
 		obs_data_release(font);
+	}
+	obs_data_t *gfont = obs_data_get_obj(s, "font_graph");
+	if (gfont) {
+		f->graph_font_face = obs_data_get_string(gfont, "face");
+		f->graph_font_size = (int)obs_data_get_int(gfont, "size");
+		f->graph_font_flags = (uint32_t)obs_data_get_int(gfont, "flags");
+		obs_data_release(gfont);
 	}
 	if (f->font_face.empty())
 		f->font_face = "Impact";
@@ -507,6 +518,46 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_release(font);
 }
 
+/* Signal presets: apply tuned detection values for a signal family. */
+enum signal_preset_e {
+	SIG_PRESET_CUSTOM = 0, /* no-op: keep the individual sliders */
+	SIG_PRESET_MODERN = 1, /* PS5-class: clean progressive HDMI     */
+	SIG_PRESET_RETRO = 2,  /* PS3-class: interlaced legacy signal   */
+};
+
+/* User-verified per family (Akari ground truth on PS3):
+ * - modern/progressive: sensitivity 0.0005, pixel_threshold 5, sample_step 32
+ * - retro/interlaced:   sensitivity 0.0002, pixel_threshold 24, sample_step 3
+ * NOTE: do NOT call obs_properties_apply_settings here — it re-triggers the
+ * property view refresh and this callback, growing the stack until OBS
+ * crashes. Just write the values into the settings object; they are saved
+ * on OK (and sliders show them the next time the dialog opens). */
+static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, obs_data_t *settings)
+{
+	(void)props;
+	(void)p;
+	const int preset = (int)obs_data_get_int(settings, "signal_preset");
+	if (preset == SIG_PRESET_MODERN) {
+		obs_data_set_double(settings, "sensitivity", 0.0005);
+		obs_data_set_int(settings, "pixel_threshold", 5);
+		obs_data_set_int(settings, "sample_step", 32);
+	} else if (preset == SIG_PRESET_RETRO) {
+		obs_data_set_double(settings, "sensitivity", 0.0002);
+		obs_data_set_int(settings, "pixel_threshold", 24);
+		obs_data_set_int(settings, "sample_step", 3);
+	}
+	return true;
+}
+
+/* Manual slider edits switch the preset back to Custom. */
+static bool nrg_fa_detect_modified(obs_properties_t *props, obs_property_t *p, obs_data_t *settings)
+{
+	(void)props;
+	(void)p;
+	obs_data_set_int(settings, "signal_preset", SIG_PRESET_CUSTOM);
+	return true;
+}
+
 static obs_properties_t *nrg_fa_properties(void *unused)
 {
 	(void)unused;
@@ -514,19 +565,30 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 
 	/* --- Detection --- */
 	obs_properties_t *g_det = obs_properties_create();
+	obs_property_t *preset = obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
+							 OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
+	obs_property_list_add_int(preset, "Modern / progressive (PS5-class)", SIG_PRESET_MODERN);
+	obs_property_list_add_int(preset, "Retro / interlaced (PS3-class)", SIG_PRESET_RETRO);
+	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
 	/* Capped at 5%: higher values would classify almost everything as a
      * duplicate and brick the reading (the old range went up to 500%). */
-	obs_properties_add_float_slider(g_det, "sensitivity", "Detection threshold (fraction of changed samples)", 0.0,
-					0.05, 0.0001);
-	obs_properties_add_int_slider(g_det, "pixel_threshold", "Pixel threshold (luma)", 1, 64, 1);
-	obs_properties_add_int_slider(g_det, "sample_step", "Sampling step (px)", 1, 32, 1);
+	obs_property_t *sens = obs_properties_add_float_slider(
+		g_det, "sensitivity", "Detection threshold (fraction of changed samples)", 0.0, 0.05, 0.0001);
+	obs_property_t *pix =
+		obs_properties_add_int_slider(g_det, "pixel_threshold", "Pixel threshold (luma)", 1, 64, 1);
+	obs_property_t *step = obs_properties_add_int_slider(g_det, "sample_step", "Sampling step (px)", 1, 32, 1);
+	obs_property_set_modified_callback(sens, nrg_fa_detect_modified);
+	obs_property_set_modified_callback(pix, nrg_fa_detect_modified);
+	obs_property_set_modified_callback(step, nrg_fa_detect_modified);
 	obs_properties_add_int(g_det, "update_interval", "Update interval (s)", 1, 10, 1);
 	obs_properties_add_bool(g_det, "reliability_check", "Reliability check");
 	obs_properties_add_group(p, "grp_detection", "Detection", OBS_GROUP_NORMAL, g_det);
 
 	/* --- Text overlay --- */
 	obs_properties_t *g_txt = obs_properties_create();
-	obs_properties_add_font(g_txt, "font", "Font");
+	obs_properties_add_font(g_txt, "font", "Stats font (FPS text)");
+	obs_properties_add_font(g_txt, "font_graph", "Graph caption font");
 	obs_properties_add_color(g_txt, "text_color", "Text color");
 	obs_properties_add_color(g_txt, "bg_color", "Background color");
 	obs_properties_add_int_slider(g_txt, "text_bg_opacity", "Background opacity (%)", 0, 100, 1);
@@ -780,6 +842,7 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 		f->first_frame = false;
 		f->window_start_ns = ts;
 		f->last_new_ts_ns = ts;
+		f->last_counted_ts_ns = ts;
 		f->first_ts_ns = ts;
 		blog(LOG_INFO, "[nrg-framerate] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)", frame->width,
 		     frame->height, (int)frame->format, f->sample_step, f->sensitivity, f->pixel_threshold);
@@ -887,19 +950,8 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 			f->last_ft_hist = f->last_frametime_ms;
 		}
 		f->last_counted_ts_ns = ts;
-	} else if (f->static_mode || (f->last_counted_ts_ns != 0 && ts - f->last_counted_ts_ns > 50000000ull)) {
-		/* static scene: no content change for a while. Once entered,
-         * count EVERY arrival (frame-doubled 30 fps has new frames every
-         * 33 ms so it never reaches this mode; a truly static 60 fps
-         * source reads 60 instead of the ~20 from the 50 ms re-arm). */
-		f->static_mode = true;
-		counted = true;
-		f->last_frametime_ms = (double)(ts - f->last_counted_ts_ns) / 1000000.0;
-		const double inst = f->last_frametime_ms > 0.0 ? 1000.0 / f->last_frametime_ms : 0.0;
-		f->ema_fps = f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
-		f->last_ft_hist = f->last_frametime_ms;
-		f->last_counted_ts_ns = ts;
 	}
+
 	if (counted)
 		f->window_counted++;
 
@@ -923,7 +975,15 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 		f->pub_chg = changed_ratio;
 		const double elapsed_s = ts > f->window_start_ns ? (double)(ts - f->window_start_ns) / 1000000000.0
 								 : 0.0;
-		f->pub_win_fps = elapsed_s > 0.0 ? (double)f->window_counted / elapsed_s : 0.0;
+		/* Report the last REAL measured rate. Counting arrivals on a static
+         * scene inflated the readout to the 60 Hz transport cadence even
+         * when the console renders 30 fps (PS3 frame doubling) — Akari on
+         * the console is the ground truth and shows 30 on a paused frame.
+         * When no frames were counted this window, HOLD the previous real
+         * value instead of counting arrivals. */
+		if (f->window_counted > 0 && elapsed_s > 0.0)
+			f->hold_win_fps = (double)f->window_counted / elapsed_s;
+		f->pub_win_fps = f->hold_win_fps;
 
 		f->fps_hist.push_back(f->ema_fps);
 		f->ft_hist.push_back(f->last_ft_hist);
@@ -946,16 +1006,16 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 	const uint64_t interval_ns = (uint64_t)f->update_interval * 1000000000ull;
 	if (ts - f->window_start_ns >= interval_ns) {
 		const double secs = (double)(ts - f->window_start_ns) / 1000000000.0;
-		const double win_fps = secs > 0.0 ? (double)f->window_counted / secs : 0.0;
+		const double win_fps = f->hold_win_fps;
 		const double proc_avg_ms = f->proc_ms_count ? f->proc_ms_accum / (double)f->proc_ms_count : 0.0;
 		blog(LOG_INFO,
 		     "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
 		     "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
-		     "band=%.3f gap=%.3f | proc=%.3fms",
+		     "band=%.3f gap=%.3f | proc=%.3fms | ema=%.2f",
 		     win_fps, (unsigned long long)f->window_new, (unsigned long long)f->window_dup,
 		     (unsigned long long)f->window_tears, f->last_frametime_ms, (unsigned long long)f->new_total,
 		     (unsigned long long)f->dup_total, (unsigned long long)f->tear_total, changed_ratio * 100.0,
-		     band_frac, tear_gap, proc_avg_ms);
+		     band_frac, tear_gap, proc_avg_ms, f->ema_fps);
 		f->window_start_ns = ts;
 		f->window_new = 0;
 		f->window_dup = 0;
@@ -1164,13 +1224,25 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 	font.setBold((f->font_flags & OBS_FONT_BOLD) != 0);
 	font.setItalic((f->font_flags & OBS_FONT_ITALIC) != 0);
 	QFontMetrics fm(font);
-	QFont sfont(QString::fromStdString(f->font_face), std::max(9, f->font_size * 3 / 4));
+	/* Graph captions use their own font when configured; empty face or
+     * zero size falls back to a 3/4-scale copy of the FPS stats font. */
+	const std::string &gface = f->graph_font_face.empty() ? f->font_face : f->graph_font_face;
+	const int gsize = f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
+	const uint32_t gflags = f->graph_font_size > 0 ? f->graph_font_flags : f->font_flags;
+	QFont sfont(QString::fromStdString(gface), gsize);
+	sfont.setBold((gflags & OBS_FONT_BOLD) != 0);
+	sfont.setItalic((gflags & OBS_FONT_ITALIC) != 0);
 
 	/* ---- text surface ---- */
 	{
 		char l1[64], l2[64], l3[64], l4[64];
 		if (measured) {
-			std::snprintf(l1, sizeof(l1), "FPS %.2f", fps);
+			/* The main FPS readout shows the 1 s window rate (win_fps),
+			 * NOT the EMA: the EMA converges too slowly for consoles with
+			 * wildly varying framerates (PS3 12-30 fps with pauses) and
+			 * kept showing inflated values (e.g. 49 while the window read
+			 * 30). win_fps is the same value the log line reports. */
+			std::snprintf(l1, sizeof(l1), "FPS %.2f", wfps > 0.0 ? wfps : fps);
 			std::snprintf(l2, sizeof(l2), "win %.2f | %.2f ms", wfps, ft);
 			std::snprintf(l3, sizeof(l3), "chg %.2f%%", chg * 100.0);
 			std::snprintf(l4, sizeof(l4), "new %llu | dup %llu | tear %llu", (unsigned long long)nt,
