@@ -55,6 +55,8 @@
 
 #include <cstdint>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -67,13 +69,36 @@
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.7"
+#define NRG_FA_VERSION "0.9.8"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
 
+/* Frame handed from the OBS video thread to the analysis worker. Only
+ * plane 0 is copied (RGBA pixels or Y plane): that is all the analyzer
+ * and tear diagnostics read. Copying is a plain memcpy (~1-2 ms at 4K)
+ * so the render thread stays at the full frame rate even when the
+ * analysis itself is slow (the PS2 full-sampling preset takes ~30 ms).
+ * The worker naturally drops frames when it cannot keep up, which is
+ * exactly the every-other-frame cadence that pairs interlaced fields. */
+struct nrg_fa_pending_frame {
+	std::vector<uint8_t> data;
+	uint32_t linesize = 0;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	video_format format = VIDEO_FORMAT_NONE;
+	uint64_t timestamp = 0;
+};
+
 struct nrg_fa_filter {
 	obs_source_t *context = nullptr;
+
+	/* analysis worker (frame analysis + counting + publishing) */
+	std::thread analysis_thread;
+	std::mutex queue_mutex;
+	std::condition_variable queue_cv;
+	std::deque<nrg_fa_pending_frame> queue;
+	bool analysis_stop = false;
 
 	fsx::FrameAnalyzer analyzer;
 
@@ -83,6 +108,11 @@ struct nrg_fa_filter {
 	uint32_t pixel_threshold = 1; /* luma delta counting as changed */
 	uint32_t update_interval = 1;
 	bool reliability_check = true;
+	bool field_pairing = false; /* interlaced BOB: compare N vs N-2    */
+	bool interp_detect = false; /* motion-adaptive: genuine-frame fit  */
+	double interp_threshold = 0.75;
+	double interp_err_avg = 0.0;  /* last interpolation fit error (log) */
+	double interp_frac_avg = 0.0; /* motion-region deviation fraction  */
 
 	/* graph / tear settings */
 	uint32_t history_len = 120;     /* frametime graph samples */
@@ -132,16 +162,16 @@ struct nrg_fa_filter {
 	bool bypass_render = false; /* debug: pure pass-through (no GPU) */
 	bool show_fps_graph = true;
 	bool show_ft_graph = true;
-	bool show_win = true;
+	bool show_frametime = true; /* standalone frametime (ms) line     */
 	bool show_chg = false;
 	bool show_newdup = false;
 
 	/* overlay settings */
-	std::string font_face = "Impact";      /* FPS stats text                */
+	std::string font_face = "Impact"; /* FPS stats text                */
 	int font_size = 20;
-	uint32_t font_flags = 0;          /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
-	std::string graph_font_face;      /* graph captions (own font)       */
-	int graph_font_size = 0;          /* 0 = derive from font_size * 3/4 */
+	uint32_t font_flags = 0;     /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
+	std::string graph_font_face; /* graph captions (own font)       */
+	int graph_font_size = 0;     /* 0 = derive from font_size * 3/4 */
 	uint32_t graph_font_flags = 0;
 	uint32_t text_color = 0xFFFFFFFF; /* 0xAABBGGRR */
 	uint32_t bg_color = 0xFF000000;   /* RGB only; alpha comes from opacity */
@@ -259,6 +289,11 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 	f->pixel_threshold = (uint32_t)obs_data_get_int(s, "pixel_threshold");
 	f->update_interval = (uint32_t)obs_data_get_int(s, "update_interval");
 	f->reliability_check = obs_data_get_bool(s, "reliability_check");
+	f->field_pairing = obs_data_get_bool(s, "field_pairing");
+	f->interp_detect = obs_data_get_bool(s, "interp_detect");
+	f->interp_threshold = obs_data_get_double(s, "interp_threshold");
+	f->interp_err_avg = 0.0;
+	f->interp_frac_avg = 0.0;
 	f->text_color = (uint32_t)obs_data_get_int(s, "text_color");
 	f->bg_color = (uint32_t)obs_data_get_int(s, "bg_color");
 	f->text_bg_opacity = (int)obs_data_get_int(s, "text_bg_opacity");
@@ -297,7 +332,13 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 	f->bypass_render = obs_data_get_bool(s, "bypass_render");
 	f->show_fps_graph = obs_data_get_bool(s, "show_fps_graph");
 	f->show_ft_graph = obs_data_get_bool(s, "show_ft_graph");
-	f->show_win = obs_data_get_bool(s, "show_win");
+	/* v0.9.8: 'win fps | frametime' line split - the window rate is
+     * identical to the main FPS readout, so the legacy toggle becomes a
+     * standalone frametime line with its own option. Carry the old
+     * preference over. */
+	if (obs_data_has_user_value(s, "show_win") && !obs_data_has_user_value(s, "show_frametime"))
+		obs_data_set_bool(s, "show_frametime", obs_data_get_bool(s, "show_win"));
+	f->show_frametime = obs_data_get_bool(s, "show_frametime");
 	f->show_chg = obs_data_get_bool(s, "show_chg");
 	f->show_newdup = obs_data_get_bool(s, "show_newdup");
 
@@ -404,6 +445,10 @@ static void nrg_fa_repaint_loop(nrg_fa_filter *f)
 	}
 }
 
+/* Analysis worker (defined below filter_video); forward declaration for
+ * nrg_fa_create which starts the thread. */
+static void nrg_fa_analysis_worker(struct nrg_fa_filter *f);
+
 static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *f = new nrg_fa_filter();
@@ -411,6 +456,8 @@ static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 	nrg_fa_load_settings(f, settings);
 	f->repaint_stop.store(false);
 	f->repaint_thread = std::thread(nrg_fa_repaint_loop, f);
+	f->analysis_stop = false;
+	f->analysis_thread = std::thread(nrg_fa_analysis_worker, f);
 	blog(LOG_INFO, "[nrg-framerate] filter created on source '%s'", obs_source_get_name(f->context));
 	return f;
 }
@@ -418,6 +465,13 @@ static void *nrg_fa_create(obs_data_t *settings, obs_source_t *source)
 static void nrg_fa_destroy(void *data)
 {
 	auto *f = (nrg_fa_filter *)data;
+	{
+		std::lock_guard<std::mutex> lock(f->queue_mutex);
+		f->analysis_stop = true;
+	}
+	f->queue_cv.notify_all();
+	if (f->analysis_thread.joinable())
+		f->analysis_thread.join();
 	f->repaint_stop.store(true);
 	if (f->repaint_thread.joinable())
 		f->repaint_thread.join();
@@ -460,11 +514,14 @@ static void nrg_fa_update(void *data, obs_data_t *settings)
 
 static void nrg_fa_defaults(obs_data_t *s)
 {
-	obs_data_set_default_double(s, "sensitivity", 0.0005);
+	obs_data_set_default_double(s, "sensitivity", (double)0.0005f);
 	obs_data_set_default_int(s, "sample_step", 3);
 	obs_data_set_default_int(s, "pixel_threshold", 1);
 	obs_data_set_default_int(s, "update_interval", 1);
 	obs_data_set_default_bool(s, "reliability_check", true);
+	obs_data_set_default_bool(s, "field_pairing", false);
+	obs_data_set_default_bool(s, "interp_detect", false);
+	obs_data_set_default_double(s, "interp_threshold", 0.75);
 	obs_data_set_default_int(s, "text_color", 0xFFFFFFFF);
 	obs_data_set_default_int(s, "bg_color", 0xFF000000);
 	obs_data_set_default_int(s, "text_bg_opacity", 0);
@@ -503,7 +560,7 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_default_bool(s, "bypass_render", false);
 	obs_data_set_default_bool(s, "show_fps_graph", true);
 	obs_data_set_default_bool(s, "show_ft_graph", true);
-	obs_data_set_default_bool(s, "show_win", true);
+	obs_data_set_default_bool(s, "show_frametime", true);
 	obs_data_set_default_bool(s, "show_chg", false);
 	obs_data_set_default_bool(s, "show_newdup", false);
 
@@ -520,14 +577,15 @@ static void nrg_fa_defaults(obs_data_t *s)
 
 /* Signal presets: apply tuned detection values for a signal family. */
 enum signal_preset_e {
-	SIG_PRESET_CUSTOM = 0,   /* no-op: keep the individual sliders */
-	SIG_PRESET_MODERN = 1,   /* PS5-class: clean progressive HDMI   */
-	SIG_PRESET_RETRO = 2,    /* PS3-class: interlaced legacy signal */
+	SIG_PRESET_CUSTOM = 0,     /* no-op: keep the individual sliders */
+	SIG_PRESET_MODERN = 1,     /* PS5-class: clean progressive HDMI   */
+	SIG_PRESET_RETRO = 2,      /* PS3-class: interlaced legacy signal */
 	SIG_PRESET_RETRO_DARK = 3, /* PS3-class: very dark scenes        */
+	SIG_PRESET_PS2 = 4,        /* PS2-class: full sampling, max sens  */
 };
 
 /* User-verified per family (Akari ground truth on PS3):
- * - modern/progressive: sensitivity 0.0005, pixel_threshold 5, sample_step 32
+ * - modern/progressive: sensitivity 0.0005, pixel_threshold 4, sample_step 8
  * - retro/interlaced:   sensitivity 0.0002, pixel_threshold 40, sample_step 3
  * NOTE: do NOT call obs_properties_apply_settings here — it re-triggers the
  * property view refresh and this callback, growing the stack until OBS
@@ -539,32 +597,76 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 	(void)p;
 	const int preset = (int)obs_data_get_int(settings, "signal_preset");
 	if (preset == SIG_PRESET_MODERN) {
-		obs_data_set_double(settings, "sensitivity", 0.0005);
-		obs_data_set_int(settings, "pixel_threshold", 5);
-		obs_data_set_int(settings, "sample_step", 32);
+		/* Write the exact float the combo item holds: OBS matches combo
+         * values with == on doubles, so a plain 0.0005 literal would
+         * never find the 0.0005f item and the refresh would re-fire the
+         * detect callbacks, resetting the preset to Custom. */
+		obs_data_set_double(settings, "sensitivity", (double)0.0005f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
 	} else if (preset == SIG_PRESET_RETRO) {
-		obs_data_set_double(settings, "sensitivity", 0.0002);
+		obs_data_set_double(settings, "sensitivity", (double)0.0002f);
 		/* 40: bright combat scenes (God of War) add large luma deltas
          * per field that a lower pixel threshold mistook for new frames */
 		obs_data_set_int(settings, "pixel_threshold", 40);
 		obs_data_set_int(settings, "sample_step", 3);
+		obs_data_set_bool(settings, "field_pairing", true);
 	} else if (preset == SIG_PRESET_RETRO_DARK) {
-		obs_data_set_double(settings, "sensitivity", 0.0002);
+		obs_data_set_double(settings, "sensitivity", (double)0.0002f);
 		/* Dark scenes compress luma near zero, so a 40 threshold rejects
          * all real motion (reads ~1 fps while the console draws 19);
          * carrier noise is also small in dark areas, so 12 works. */
 		obs_data_set_int(settings, "pixel_threshold", 12);
 		obs_data_set_int(settings, "sample_step", 3);
+		obs_data_set_bool(settings, "field_pairing", true);
+	} else if (preset == SIG_PRESET_PS2) {
+		/* User-verified on PS2 (RetroTink chain): the same detection
+         * values as the Modern preset read Tekken 60, DMC1 PAL 50 and
+         * Genji PAL 60 correctly with the OBS preview at a stable 60/60.
+         * Kept as a separate labelled option so PS2 users have an
+         * obvious starting point. */
+		obs_data_set_double(settings, "sensitivity", (double)0.0005f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
+		obs_data_set_bool(settings, "interp_detect", false);
 	}
 	return true;
 }
 
-/* Manual slider edits switch the preset back to Custom. */
+/* Return the preset whose detection values the settings currently match,
+ * or Custom. Called from the detect callbacks: OBS refreshes the
+ * property view AFTER the preset callback returns (deferred), re-firing
+ * these callbacks — a plain "always reset to Custom" there would undo
+ * the preset selection immediately. Matching the values instead is
+ * deterministic: the preset survives the refresh, and any real manual
+ * edit that no longer matches any preset flips the combo to Custom. */
+static int nrg_fa_match_preset(obs_data_t *settings)
+{
+	const double sens = obs_data_get_double(settings, "sensitivity");
+	const int pix = (int)obs_data_get_int(settings, "pixel_threshold");
+	const int step = (int)obs_data_get_int(settings, "sample_step");
+	const double e = 1e-6;
+	/* Modern and PS2 share the same detection values, so the combo can
+     * only be told apart by what the user last picked: keep PS2 sticky
+     * while its values still match, otherwise Modern. */
+	if (std::abs(sens - 0.0005) < e && pix == 4 && step == 8) {
+		const int cur = (int)obs_data_get_int(settings, "signal_preset");
+		return cur == SIG_PRESET_PS2 ? SIG_PRESET_PS2 : SIG_PRESET_MODERN;
+	}
+	if (std::abs(sens - 0.0002) < e && pix == 40 && step == 3)
+		return SIG_PRESET_RETRO;
+	if (std::abs(sens - 0.0002) < e && pix == 12 && step == 3)
+		return SIG_PRESET_RETRO_DARK;
+	return SIG_PRESET_CUSTOM;
+}
+
 static bool nrg_fa_detect_modified(obs_properties_t *props, obs_property_t *p, obs_data_t *settings)
 {
 	(void)props;
 	(void)p;
-	obs_data_set_int(settings, "signal_preset", SIG_PRESET_CUSTOM);
+	obs_data_set_int(settings, "signal_preset", nrg_fa_match_preset(settings));
 	return true;
 }
 
@@ -575,13 +677,13 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 
 	/* --- Detection --- */
 	obs_properties_t *g_det = obs_properties_create();
-	obs_property_t *preset =
-		obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
-					OBS_COMBO_FORMAT_INT);
+	obs_property_t *preset = obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
+							 OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
 	obs_property_list_add_int(preset, "Modern / progressive (PS5-class)", SIG_PRESET_MODERN);
 	obs_property_list_add_int(preset, "Retro / interlaced (PS3-class)", SIG_PRESET_RETRO);
 	obs_property_list_add_int(preset, "Retro / dark scenes (PS3-class)", SIG_PRESET_RETRO_DARK);
+	obs_property_list_add_int(preset, "Retro / PS2 (RetroTink)", SIG_PRESET_PS2);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
 	/* Sensitivity was a 0..0.05 slider: too fine to drag (0.00025 per px,
      * looks dead). A combo with the useful fractions (preset values and
@@ -607,8 +709,8 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	const int pix_vals[] = {1, 2, 4, 5, 8, 12, 16, 24, 32, 40, 48, 64};
 	for (int v : pix_vals)
 		obs_property_list_add_int(pix, std::to_string(v).c_str(), v);
-	obs_property_t *step = obs_properties_add_list(g_det, "sample_step", "Sampling step (px)",
-						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_t *step = obs_properties_add_list(g_det, "sample_step", "Sampling step (px)", OBS_COMBO_TYPE_LIST,
+						       OBS_COMBO_FORMAT_INT);
 	const int step_vals[] = {1, 2, 3, 4, 8, 16, 32};
 	for (int v : step_vals)
 		obs_property_list_add_int(step, std::to_string(v).c_str(), v);
@@ -617,6 +719,9 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	obs_property_set_modified_callback(step, nrg_fa_detect_modified);
 	obs_properties_add_int(g_det, "update_interval", "Update interval (s)", 1, 10, 1);
 	obs_properties_add_bool(g_det, "reliability_check", "Reliability check");
+	obs_properties_add_bool(g_det, "field_pairing", "Field pairing (interlaced BOB: compare every 2nd frame)");
+	obs_properties_add_bool(g_det, "interp_detect", "Interpolation detection (motion-adaptive deinterlacer)");
+	obs_properties_add_float_slider(g_det, "interp_threshold", "Interpolation threshold (luma)", 0.1, 4.0, 0.05);
 	obs_properties_add_group(p, "grp_detection", "Detection", OBS_GROUP_NORMAL, g_det);
 
 	/* --- Text overlay --- */
@@ -639,7 +744,7 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	obs_property_list_add_int(pos, "Bottom Right", 8);
 	obs_properties_add_int(g_txt, "offset_x", "Offset X (px)", 0, 200, 1);
 	obs_properties_add_int(g_txt, "offset_y", "Offset Y (px)", 0, 200, 1);
-	obs_properties_add_bool(g_txt, "show_win", "Show 'win FPS | frametime (ms)' line");
+	obs_properties_add_bool(g_txt, "show_frametime", "Show frametime (ms) line");
 	obs_properties_add_bool(g_txt, "show_chg", "Show 'chg %' (changed-pixel ratio) line");
 	obs_properties_add_bool(g_txt, "show_newdup", "Show 'new | dup | tear' counters line");
 	obs_properties_add_group(p, "grp_text", "Text overlay", OBS_GROUP_NORMAL, g_txt);
@@ -780,6 +885,275 @@ static void nrg_fa_write_pgm(const std::string &path, const uint8_t *y, uint32_t
 	std::fclose(f);
 }
 
+/* Analysis worker: takes frames off the queue and runs the full
+ * detection + counting + publishing pipeline on its own thread, so a slow
+ * analysis (the PS2 full-sampling preset takes ~30 ms at 4K) never blocks
+ * the OBS render thread. When the worker falls behind, queue entries are
+ * dropped - which is the desired every-other-frame cadence that pairs
+ * interlaced fields on 25 fps PAL sources. */
+static void nrg_fa_analysis_worker(struct nrg_fa_filter *f)
+{
+	for (;;) {
+		nrg_fa_pending_frame p;
+		{
+			std::unique_lock<std::mutex> lock(f->queue_mutex);
+			f->queue_cv.wait(lock, [f] { return f->analysis_stop || !f->queue.empty(); });
+			if (f->analysis_stop && f->queue.empty())
+				break;
+			p = std::move(f->queue.front());
+			f->queue.pop_front();
+		}
+
+		const uint8_t *plane = p.data.data();
+		const uint32_t linesize = p.linesize;
+		const uint32_t width = p.width;
+		const uint32_t height = p.height;
+		const uint64_t ts = p.timestamp;
+
+		f->width = width;
+		f->height = height;
+
+		const fsx::PixFmt fmt = map_format(p.format);
+		if (fmt == fsx::PixFmt::Unknown) {
+			if (f->first_frame)
+				blog(LOG_WARNING, "[nrg-framerate] unsupported video format %d: FPS not measured",
+				     (int)p.format);
+			continue;
+		}
+
+		bool is_new = false;
+		double changed_ratio = 0.0;
+		double mean_diff = 0.0;
+		double band_frac = 0.0;
+		double tear_gap = 0.0;
+		double tear_chg = 0.0;
+		int tear_line = -1;
+		const uint64_t t0 = (uint64_t)os_gettime_ns();
+		f->analyzer.process(&plane, &linesize, fmt, width, height, f->sample_step, f->pixel_threshold,
+				    f->sensitivity, &is_new, &changed_ratio, &mean_diff, &band_frac,
+				    f->tear_detect ? &tear_gap : nullptr, f->tear_detect ? &tear_chg : nullptr,
+				    f->tear_detect ? &tear_line : nullptr, f->field_pairing, f->interp_detect,
+				    f->interp_threshold);
+		f->interp_err_avg = f->analyzer.interp_err();
+		f->interp_frac_avg = f->analyzer.interp_frac();
+		const double proc_ms = (double)((uint64_t)os_gettime_ns() - t0) / 1000000.0;
+		f->proc_ms_accum += proc_ms;
+		f->proc_ms_count++;
+
+		/* Debug frame-timing (see original filter_video notes). */
+		if (f->timing_dump && !f->timing_armed) {
+			f->timing_armed = true;
+			f->timing_last_arrive_ns = 0;
+			f->timing_ms.clear();
+			blog(LOG_INFO, "[nrg-framerate] timing capture armed (5 s)");
+		}
+		if (f->timing_armed) {
+			const uint64_t now_ns = (uint64_t)os_gettime_ns();
+			if (f->timing_last_arrive_ns != 0) {
+				const double gap_ms = (double)(now_ns - f->timing_last_arrive_ns) / 1000000.0;
+				f->timing_ms.push_back(gap_ms);
+			}
+			f->timing_last_arrive_ns = now_ns;
+			if (f->timing_ms.size() >= f->timing_target) {
+				unsigned hist[41] = {0};
+				unsigned overflow = 0;
+				double sum = 0.0, mn = 1e9, mx = 0.0;
+				for (double g : f->timing_ms) {
+					sum += g;
+					if (g < mn)
+						mn = g;
+					if (g > mx)
+						mx = g;
+					int b = (int)(g + 0.5);
+					if (b < 0)
+						b = 0;
+					if (b >= 40) {
+						overflow++;
+						b = 40;
+					}
+					hist[b]++;
+				}
+				const double mean = sum / (double)f->timing_ms.size();
+				std::string h;
+				for (int i = 0; i <= 38; i += 2) {
+					if (hist[i] || hist[i + 1])
+						h += std::to_string(i) + "-" + std::to_string(i + 1) +
+						     "ms:" + std::to_string(hist[i] + hist[i + 1]) + " ";
+				}
+				if (hist[40])
+					h += "40+ms:" + std::to_string(hist[40]) + " ";
+				blog(LOG_INFO,
+				     "[nrg-framerate] timing n=%zu mean=%.2fms min=%.2f "
+				     "max=%.2f ovf=%u | %s",
+				     f->timing_ms.size(), mean, mn, mx, overflow, h.c_str());
+				f->timing_armed = false;
+				f->timing_dump = false;
+			}
+		}
+
+		if (f->first_frame) {
+			f->first_frame = false;
+			f->window_start_ns = ts;
+			f->last_new_ts_ns = ts;
+			f->last_counted_ts_ns = ts;
+			f->first_ts_ns = ts;
+			blog(LOG_INFO, "[nrg-framerate] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)", width,
+			     height, (int)p.format, f->sample_step, f->sensitivity, f->pixel_threshold);
+			continue;
+		}
+
+		/* tear pattern (motion-compensated, lagged, temporally gated) */
+		const bool tear_pattern = f->tear_detect && changed_ratio >= 0.02 &&
+					  tear_gap >= f->tear_gap_threshold && tear_chg >= f->tear_min_chg &&
+					  tear_chg <= 0.85;
+		const bool tear_like = tear_pattern && f->prev_tear_pattern && tear_line >= 0 &&
+				       std::abs(tear_line - f->prev_tear_line) >= f->tear_gap_drift;
+		f->prev_tear_pattern = tear_pattern;
+		f->prev_tear_line = tear_line;
+
+		if (tear_pattern && f->tear_dump) {
+			const double now_s = (double)ts / 1000000000.0;
+			if (now_s - f->last_tear_log >= 1.0) {
+				f->last_tear_log = now_s;
+				blog(LOG_INFO, "[nrg-framerate] tear pattern: gap=%.3f chg=%.3f line=%d prev_line=%d",
+				     tear_gap, tear_chg, tear_line, f->prev_tear_line);
+			}
+		}
+
+		if (f->tear_dump) {
+			const uint8_t *yplane = nullptr;
+			uint32_t ystride = 0;
+			switch (fmt) {
+			case fsx::PixFmt::NV12:
+			case fsx::PixFmt::I420:
+			case fsx::PixFmt::I422:
+			case fsx::PixFmt::I444:
+			case fsx::PixFmt::Y800:
+				yplane = plane;
+				ystride = linesize;
+				break;
+			default:
+				break;
+			}
+			if (yplane) {
+				const uint32_t sw = std::max<uint32_t>(1, width / 4);
+				const uint32_t sh = std::max<uint32_t>(1, height / 4);
+				if (f->prev_full_w_ != sw || f->prev_full_h_ != sh) {
+					f->prev_full_.assign((size_t)sw * sh, 0);
+					f->prev_full_w_ = sw;
+					f->prev_full_h_ = sh;
+				}
+				if (tear_pattern && f->tear_dump_left > 0) {
+					f->tear_dump_left--;
+					f->tear_dump_seq++;
+					std::error_code ec;
+					std::filesystem::path dir =
+						std::filesystem::temp_directory_path(ec) / "nrgfa-tear-dumps";
+					std::filesystem::create_directories(dir, ec);
+					const int s = f->tear_dump_seq;
+					nrg_fa_write_pgm((dir / ("pair_" + std::to_string(s) + "_prev.pgm")).string(),
+							 f->prev_full_.data(), sw, sh, sw);
+					std::vector<uint8_t> cur_small((size_t)sw * sh);
+					for (uint32_t y = 0; y < sh; ++y)
+						for (uint32_t x = 0; x < sw; ++x)
+							cur_small[(size_t)y * sw + x] =
+								yplane[(size_t)(y * 4) * ystride + (x * 4)];
+					nrg_fa_write_pgm((dir / ("pair_" + std::to_string(s) + "_cur.pgm")).string(),
+							 cur_small.data(), sw, sh, sw);
+					blog(LOG_INFO, "[nrg-framerate] tear dump %d -> %s", s, dir.string().c_str());
+				}
+				for (uint32_t y = 0; y < sh; ++y)
+					for (uint32_t x = 0; x < sw; ++x)
+						f->prev_full_[(size_t)y * sw + x] =
+							yplane[(size_t)(y * 4) * ystride + (x * 4)];
+			}
+		}
+		if (tear_like) {
+			f->tear_total++;
+			f->window_tears++;
+		}
+
+		bool counted = false;
+		if (is_new || tear_like) {
+			f->static_mode = false;
+			counted = true;
+			if (f->last_counted_ts_ns != 0 && ts > f->last_counted_ts_ns) {
+				f->last_frametime_ms = (double)(ts - f->last_counted_ts_ns) / 1000000.0;
+				const double inst = f->last_frametime_ms > 0.0 ? 1000.0 / f->last_frametime_ms : 0.0;
+				f->ema_fps = f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
+				f->last_ft_hist = f->last_frametime_ms;
+			}
+			f->last_counted_ts_ns = ts;
+		}
+
+		if (counted)
+			f->window_counted++;
+
+		if (is_new || tear_like) {
+			f->new_total++;
+			f->window_new++;
+		} else {
+			f->dup_total++;
+			f->window_dup++;
+		}
+
+		{
+			std::lock_guard<std::mutex> lk(f->mtx);
+			f->pub_fps = f->ema_fps;
+			f->pub_frametime_ms = f->last_frametime_ms;
+			f->pub_new_total = f->new_total;
+			f->pub_dup_total = f->dup_total;
+			f->pub_tear_total = f->tear_total;
+			f->pub_measured = true;
+			f->pub_chg = changed_ratio;
+			const double elapsed_s =
+				ts > f->window_start_ns ? (double)(ts - f->window_start_ns) / 1000000000.0 : 0.0;
+			if (f->window_counted > 0 && elapsed_s > 0.0)
+				f->hold_win_fps = (double)f->window_counted / elapsed_s;
+			f->pub_win_fps = f->hold_win_fps;
+
+			f->fps_hist.push_back(f->ema_fps);
+			f->ft_hist.push_back(f->last_ft_hist);
+			f->tear_hist.push_back(tear_like ? 1 : 0);
+			f->tear_fps_hist.push_back(tear_like ? 1 : 0);
+			if (f->fps_hist.size() > f->fps_history_len)
+				f->fps_hist.erase(f->fps_hist.begin());
+			if (f->ft_hist.size() > f->history_len)
+				f->ft_hist.erase(f->ft_hist.begin());
+			if (f->tear_hist.size() > f->history_len)
+				f->tear_hist.erase(f->tear_hist.begin());
+			if (f->tear_fps_hist.size() > f->fps_history_len)
+				f->tear_fps_hist.erase(f->tear_fps_hist.begin());
+			f->pub_fps_hist = f->fps_hist;
+			f->pub_ft_hist = f->ft_hist;
+			f->pub_tear_hist = f->tear_hist;
+			f->pub_tear_fps_hist = f->tear_fps_hist;
+		}
+
+		const uint64_t interval_ns = (uint64_t)f->update_interval * 1000000000ull;
+		if (ts - f->window_start_ns >= interval_ns) {
+			const double win_fps = f->hold_win_fps;
+			const double proc_avg_ms = f->proc_ms_count ? f->proc_ms_accum / (double)f->proc_ms_count : 0.0;
+			blog(LOG_INFO,
+			     "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
+			     "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
+			     "band=%.3f gap=%.3f | proc=%.3fms | ema=%.2f | ierr=%.3f ifrac=%.3f",
+			     win_fps, (unsigned long long)f->window_new, (unsigned long long)f->window_dup,
+			     (unsigned long long)f->window_tears, f->last_frametime_ms,
+			     (unsigned long long)f->new_total, (unsigned long long)f->dup_total,
+			     (unsigned long long)f->tear_total, changed_ratio * 100.0, band_frac, tear_gap, proc_avg_ms,
+			     f->ema_fps, f->interp_err_avg, f->interp_frac_avg);
+			f->window_start_ns = ts;
+			f->window_new = 0;
+			f->window_dup = 0;
+			f->window_tears = 0;
+			f->window_counted = 0;
+			f->proc_ms_accum = 0.0;
+			f->proc_ms_count = 0;
+		}
+	}
+}
+
 static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_source_frame *frame)
 {
 	auto *f = (struct nrg_fa_filter *)data;
@@ -787,277 +1161,25 @@ static struct obs_source_frame *nrg_fa_filter_video(void *data, struct obs_sourc
 	f->width = frame->width;
 	f->height = frame->height;
 
-	const fsx::PixFmt fmt = map_format(frame->format);
-	if (fmt == fsx::PixFmt::Unknown) {
-		if (f->first_frame)
-			blog(LOG_WARNING, "[nrg-framerate] unsupported video format %d: FPS not measured",
-			     (int)frame->format);
-		return frame;
-	}
+	/* Fast path: copy plane 0 (RGBA pixels or Y plane) and hand the frame
+     * to the analysis worker. The copy is a plain memcpy so the render
+     * thread keeps the full frame rate; the worker does the heavy analysis
+     * and drops frames when it falls behind (the desired field-pairing
+     * cadence for interlaced sources). */
+	nrg_fa_pending_frame p;
+	p.width = frame->width;
+	p.height = frame->height;
+	p.linesize = (uint32_t)frame->linesize[0];
+	p.format = frame->format;
+	p.timestamp = frame->timestamp;
+	const size_t plane_bytes = (size_t)p.linesize * p.height;
+	p.data.assign(frame->data[0], frame->data[0] + plane_bytes);
 
-	bool is_new = false;
-	double changed_ratio = 0.0;
-	double mean_diff = 0.0;
-	double band_frac = 0.0;
-	double tear_gap = 0.0;
-	double tear_chg = 0.0;
-	int tear_line = -1;
-	/* Pass the tear pointers ONLY when detection is enabled: the tear pass
-     * (row profiles + line scan) costs ~4-5 Mops per 4K frame and must not
-     * run on the OBS video thread in the default (tear off) config. */
-	const uint64_t t0 = (uint64_t)os_gettime_ns();
-	f->analyzer.process(frame->data, frame->linesize, fmt, frame->width, frame->height, f->sample_step,
-			    f->pixel_threshold, f->sensitivity, &is_new, &changed_ratio, &mean_diff, &band_frac,
-			    f->tear_detect ? &tear_gap : nullptr, f->tear_detect ? &tear_chg : nullptr,
-			    f->tear_detect ? &tear_line : nullptr);
-	const double proc_ms = (double)((uint64_t)os_gettime_ns() - t0) / 1000000.0;
-	f->proc_ms_accum += proc_ms;
-	f->proc_ms_count++;
-
-	const uint64_t ts = frame->timestamp;
-
-	/* Debug frame-timing: record OBS arrival times (os_gettime_ns, NOT the
-     * device timestamp) so we can see the real delivery pattern. After
-     * `timing_target` samples, log a histogram of inter-arrival gaps and
-     * disarm. This reveals bursty delivery (e.g. 2x8 ms + 25 ms gap) that
-     * average frametime hides but the eye sees as stutter. */
-	if (f->timing_dump && !f->timing_armed) {
-		f->timing_armed = true;
-		f->timing_last_arrive_ns = 0;
-		f->timing_ms.clear();
-		blog(LOG_INFO, "[nrg-framerate] timing capture armed (5 s)");
-	}
-	if (f->timing_armed) {
-		const uint64_t now_ns = (uint64_t)os_gettime_ns();
-		if (f->timing_last_arrive_ns != 0) {
-			const double gap_ms = (double)(now_ns - f->timing_last_arrive_ns) / 1000000.0;
-			f->timing_ms.push_back(gap_ms);
-		}
-		f->timing_last_arrive_ns = now_ns;
-		if (f->timing_ms.size() >= f->timing_target) {
-			/* histogram: 1 ms buckets from 0..39, plus overflow at 40 */
-			unsigned hist[41] = {0};
-			unsigned overflow = 0;
-			double sum = 0.0, mn = 1e9, mx = 0.0;
-			for (double g : f->timing_ms) {
-				sum += g;
-				if (g < mn)
-					mn = g;
-				if (g > mx)
-					mx = g;
-				int b = (int)(g + 0.5);
-				if (b < 0)
-					b = 0;
-				if (b >= 40) {
-					overflow++;
-					b = 40;
-				}
-				hist[b]++;
-			}
-			const double mean = sum / (double)f->timing_ms.size();
-			std::string h;
-			for (int i = 0; i <= 38; i += 2) {
-				if (hist[i] || hist[i + 1])
-					h += std::to_string(i) + "-" + std::to_string(i + 1) +
-					     "ms:" + std::to_string(hist[i] + hist[i + 1]) + " ";
-			}
-			if (hist[40])
-				h += "40+ms:" + std::to_string(hist[40]) + " ";
-			blog(LOG_INFO,
-			     "[nrg-framerate] timing n=%zu mean=%.2fms min=%.2f "
-			     "max=%.2f ovf=%u | %s",
-			     f->timing_ms.size(), mean, mn, mx, overflow, h.c_str());
-			f->timing_armed = false;
-			f->timing_dump = false;
-		}
-	}
-
-	if (f->first_frame) {
-		f->first_frame = false;
-		f->window_start_ns = ts;
-		f->last_new_ts_ns = ts;
-		f->last_counted_ts_ns = ts;
-		f->first_ts_ns = ts;
-		blog(LOG_INFO, "[nrg-framerate] frame #1: %ux%u format=%d (step=%u sens=%.5f pix=%u)", frame->width,
-		     frame->height, (int)frame->format, f->sample_step, f->sensitivity, f->pixel_threshold);
-		return frame;
-	}
-
-	/* tear (motion-compensated, lagged by one frame, gated by temporal
-     * consistency): the aligned row-difference of two consecutive
-     * captured frames shows two change regions separated by a near-zero
-     * band when they share one render frame (the classic tear signature
-     * that survives camera motion). The temporal gate requires the same
-     * pattern to repeat in the previous pair AND the tear line to have
-     * moved (a static gap — HUD band, parallax split, two moving
-     * objects — is NOT a tear). */
-	const bool tear_pattern = f->tear_detect && changed_ratio >= 0.02 && /* real scene motion */
-				  tear_gap >= f->tear_gap_threshold && tear_chg >= f->tear_min_chg && tear_chg <= 0.85;
-	const bool tear_like = tear_pattern && f->prev_tear_pattern && tear_line >= 0 &&
-			       std::abs(tear_line - f->prev_tear_line) >= f->tear_gap_drift;
-	f->prev_tear_pattern = tear_pattern;
-	f->prev_tear_line = tear_line;
-
-	/* Pattern diagnostics: log values ~1x/s while the raw pattern fires. */
-	if (tear_pattern && f->tear_dump) {
-		const double now_s = (double)ts / 1000000000.0;
-		if (now_s - f->last_tear_log >= 1.0) {
-			f->last_tear_log = now_s;
-			blog(LOG_INFO,
-			     "[nrg-framerate] tear pattern: gap=%.3f chg=%.3f "
-			     "line=%d prev_line=%d",
-			     tear_gap, tear_chg, tear_line, f->prev_tear_line);
-		}
-	}
-
-	/* Debug: dump quarter-res luma pairs whenever the raw tear pattern
-     * fires, for offline analysis of false positives. YUV sources copy
-     * the luma plane directly; RGB sources are skipped. */
-	if (f->tear_dump) {
-		const uint8_t *plane = nullptr;
-		uint32_t pstride = 0;
-		switch (fmt) {
-		case fsx::PixFmt::NV12:
-		case fsx::PixFmt::I420:
-		case fsx::PixFmt::I422:
-		case fsx::PixFmt::I444:
-		case fsx::PixFmt::Y800:
-			plane = frame->data[0];
-			pstride = (uint32_t)frame->linesize[0];
-			break;
-		default:
-			break;
-		}
-		if (plane) {
-			const uint32_t sw = std::max<uint32_t>(1, frame->width / 4);
-			const uint32_t sh = std::max<uint32_t>(1, frame->height / 4);
-			if (f->prev_full_w_ != sw || f->prev_full_h_ != sh) {
-				f->prev_full_.assign((size_t)sw * sh, 0);
-				f->prev_full_w_ = sw;
-				f->prev_full_h_ = sh;
-			}
-			if (tear_pattern && f->tear_dump_left > 0) {
-				f->tear_dump_left--;
-				f->tear_dump_seq++;
-				std::error_code ec;
-				std::filesystem::path dir =
-					std::filesystem::temp_directory_path(ec) / "nrgfa-tear-dumps";
-				std::filesystem::create_directories(dir, ec);
-				const int s = f->tear_dump_seq;
-				nrg_fa_write_pgm((dir / ("pair_" + std::to_string(s) + "_prev.pgm")).string(),
-						 f->prev_full_.data(), sw, sh, sw);
-				/* Current frame at quarter res (fresh downsample). */
-				std::vector<uint8_t> cur_small((size_t)sw * sh);
-				for (uint32_t y = 0; y < sh; ++y)
-					for (uint32_t x = 0; x < sw; ++x)
-						cur_small[(size_t)y * sw + x] =
-							plane[(size_t)(y * 4) * pstride + (x * 4)];
-				nrg_fa_write_pgm((dir / ("pair_" + std::to_string(s) + "_cur.pgm")).string(),
-						 cur_small.data(), sw, sh, sw);
-				blog(LOG_INFO, "[nrg-framerate] tear dump %d -> %s", s, dir.string().c_str());
-			}
-			/* Roll the quarter-res previous frame. */
-			for (uint32_t y = 0; y < sh; ++y)
-				for (uint32_t x = 0; x < sw; ++x)
-					f->prev_full_[(size_t)y * sw + x] = plane[(size_t)(y * 4) * pstride + (x * 4)];
-		}
-	}
-	if (tear_like) {
-		f->tear_total++;
-		f->window_tears++;
-	}
-
-	/* FPS counting: count a frame when its CONTENT is new (a 30 fps game
-     * delivered as 60 with frame doubling then reads 30), but on a mostly
-     * static scene (no new frame for >50 ms) fall back to the arrival
-     * cadence so a steady 60 fps source with an idle image still reads
-     * ~60 instead of ~10. new/dup remain as informational counters. */
-	bool counted = false;
-	if (is_new || tear_like) {
-		/* real content change: count this frame, leave static mode */
-		f->static_mode = false;
-		counted = true;
-		if (f->last_counted_ts_ns != 0 && ts > f->last_counted_ts_ns) {
-			f->last_frametime_ms = (double)(ts - f->last_counted_ts_ns) / 1000000.0;
-			const double inst = f->last_frametime_ms > 0.0 ? 1000.0 / f->last_frametime_ms : 0.0;
-			f->ema_fps = f->ema_fps > 0.0 ? f->ema_fps * 0.7 + inst * 0.3 : inst;
-			f->last_ft_hist = f->last_frametime_ms;
-		}
-		f->last_counted_ts_ns = ts;
-	}
-
-	if (counted)
-		f->window_counted++;
-
-	if (is_new || tear_like) {
-		f->new_total++;
-		f->window_new++;
-	} else {
-		f->dup_total++;
-		f->window_dup++;
-	}
-
-	/* publish metrics + history for the graphics thread */
 	{
-		std::lock_guard<std::mutex> lk(f->mtx);
-		f->pub_fps = f->ema_fps;
-		f->pub_frametime_ms = f->last_frametime_ms;
-		f->pub_new_total = f->new_total;
-		f->pub_dup_total = f->dup_total;
-		f->pub_tear_total = f->tear_total;
-		f->pub_measured = true;
-		f->pub_chg = changed_ratio;
-		const double elapsed_s = ts > f->window_start_ns ? (double)(ts - f->window_start_ns) / 1000000000.0
-								 : 0.0;
-		/* Report the last REAL measured rate. Counting arrivals on a static
-         * scene inflated the readout to the 60 Hz transport cadence even
-         * when the console renders 30 fps (PS3 frame doubling) — Akari on
-         * the console is the ground truth and shows 30 on a paused frame.
-         * When no frames were counted this window, HOLD the previous real
-         * value instead of counting arrivals. */
-		if (f->window_counted > 0 && elapsed_s > 0.0)
-			f->hold_win_fps = (double)f->window_counted / elapsed_s;
-		f->pub_win_fps = f->hold_win_fps;
-
-		f->fps_hist.push_back(f->ema_fps);
-		f->ft_hist.push_back(f->last_ft_hist);
-		f->tear_hist.push_back(tear_like ? 1 : 0);
-		f->tear_fps_hist.push_back(tear_like ? 1 : 0);
-		if (f->fps_hist.size() > f->fps_history_len)
-			f->fps_hist.erase(f->fps_hist.begin());
-		if (f->ft_hist.size() > f->history_len)
-			f->ft_hist.erase(f->ft_hist.begin());
-		if (f->tear_hist.size() > f->history_len)
-			f->tear_hist.erase(f->tear_hist.begin());
-		if (f->tear_fps_hist.size() > f->fps_history_len)
-			f->tear_fps_hist.erase(f->tear_fps_hist.begin());
-		f->pub_fps_hist = f->fps_hist;
-		f->pub_ft_hist = f->ft_hist;
-		f->pub_tear_hist = f->tear_hist;
-		f->pub_tear_fps_hist = f->tear_fps_hist;
+		std::lock_guard<std::mutex> lock(f->queue_mutex);
+		f->queue.push_back(std::move(p));
 	}
-
-	const uint64_t interval_ns = (uint64_t)f->update_interval * 1000000000ull;
-	if (ts - f->window_start_ns >= interval_ns) {
-		const double secs = (double)(ts - f->window_start_ns) / 1000000000.0;
-		const double win_fps = f->hold_win_fps;
-		const double proc_avg_ms = f->proc_ms_count ? f->proc_ms_accum / (double)f->proc_ms_count : 0.0;
-		blog(LOG_INFO,
-		     "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
-		     "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
-		     "band=%.3f gap=%.3f | proc=%.3fms | ema=%.2f",
-		     win_fps, (unsigned long long)f->window_new, (unsigned long long)f->window_dup,
-		     (unsigned long long)f->window_tears, f->last_frametime_ms, (unsigned long long)f->new_total,
-		     (unsigned long long)f->dup_total, (unsigned long long)f->tear_total, changed_ratio * 100.0,
-		     band_frac, tear_gap, proc_avg_ms, f->ema_fps);
-		f->window_start_ns = ts;
-		f->window_new = 0;
-		f->window_dup = 0;
-		f->window_tears = 0;
-		f->window_counted = 0;
-		f->proc_ms_accum = 0.0;
-		f->proc_ms_count = 0;
-	}
+	f->queue_cv.notify_one();
 
 	return frame;
 }
@@ -1261,8 +1383,7 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 	/* Graph captions use their own font when configured; empty face or
      * zero size falls back to a 3/4-scale copy of the FPS stats font. */
 	const std::string &gface = f->graph_font_face.empty() ? f->font_face : f->graph_font_face;
-	const int gsize =
-		f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
+	const int gsize = f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
 	const uint32_t gflags = f->graph_font_size > 0 ? f->graph_font_flags : f->font_flags;
 	QFont sfont(QString::fromStdString(gface), gsize);
 	sfont.setBold((gflags & OBS_FONT_BOLD) != 0);
@@ -1278,13 +1399,13 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 			 * kept showing inflated values (e.g. 49 while the window read
 			 * 30). win_fps is the same value the log line reports. */
 			std::snprintf(l1, sizeof(l1), "FPS %.2f", wfps > 0.0 ? wfps : fps);
-			std::snprintf(l2, sizeof(l2), "win %.2f | %.2f ms", wfps, ft);
+			std::snprintf(l2, sizeof(l2), "%.2f ms", ft);
 			std::snprintf(l3, sizeof(l3), "chg %.2f%%", chg * 100.0);
 			std::snprintf(l4, sizeof(l4), "new %llu | dup %llu | tear %llu", (unsigned long long)nt,
 				      (unsigned long long)dt, (unsigned long long)tt);
 		} else {
 			std::snprintf(l1, sizeof(l1), "FPS --");
-			std::snprintf(l2, sizeof(l2), "win --");
+			std::snprintf(l2, sizeof(l2), "--");
 			std::snprintf(l3, sizeof(l3), "chg --");
 			std::snprintf(l4, sizeof(l4), "measuring...");
 		}
@@ -1292,7 +1413,7 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 		/* assemble the visible lines (l1/FPS is always shown) */
 		std::vector<const char *> lines;
 		lines.push_back(l1);
-		if (f->show_win)
+		if (f->show_frametime)
 			lines.push_back(l2);
 		if (f->show_chg)
 			lines.push_back(l3);

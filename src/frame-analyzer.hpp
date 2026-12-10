@@ -76,8 +76,10 @@ public:
 	double process(const uint8_t *const *data, const uint32_t *linesize, PixFmt fmt, uint32_t width,
 		       uint32_t height, uint32_t step, uint32_t pixel_threshold, double sensitivity, bool *is_new,
 		       double *changed_ratio, double *mean_diff, double *changed_band_frac, double *tear_gap = nullptr,
-		       double *tear_changed = nullptr, int *tear_line_row = nullptr)
+		       double *tear_changed = nullptr, int *tear_line_row = nullptr, bool field_pairing = false,
+		       bool interp_detect = false, double interp_threshold = 0.75)
 	{
+		interp_threshold_ = interp_threshold;
 		*is_new = false;
 		*changed_ratio = 0.0;
 		*mean_diff = 0.0;
@@ -96,12 +98,25 @@ public:
 		const uint32_t gh = (height + step - 1) / step;
 		const size_t n = (size_t)gw * gh;
 
+		/* Field pairing (interlaced BOB sources): a 25/50 fps game shown
+         * through a bob deinterlacer produces alternating field frames at
+         * 60 Hz. Consecutive frames (field A vs field B) differ by combing
+         * everywhere, so a plain prev-vs-cur compare reads the field rate
+         * (60). Comparing against the frame TWO steps back instead pairs
+         * like fields (A vs A) and recovers the real frame rate. */
 		if (!have_prev_ || prev_w_ != width || prev_h_ != height || prev_step_ != step) {
 			prev_.assign(n, 0);
+			prev2_.assign(n, 0);
 			prev_w_ = width;
 			prev_h_ = height;
 			prev_step_ = step;
 			have_prev_ = false; /* fresh baseline: first frame reads 0 change */
+			have_prev2_ = false;
+			have_g0_ = have_g1_ = have_g2_ = false;
+			interp_err_ = -1.0;
+			interp_frac_ = interp_bad_ = 0.0;
+			have_err1_ = have_err2_ = have_err3_ = false;
+			interp_peak_ = false;
 		}
 
 		uint64_t sum = 0;
@@ -117,14 +132,20 @@ public:
 			bool row_changed = false;
 			for (uint32_t x = 0; x < width; x += step) {
 				const uint8_t cur = luma_at(data, linesize, fmt, x, y);
-				const uint8_t prev = have_prev_ ? prev_[idx] : cur;
+				/* Reference frame: the previous one, or - for interlaced
+                 * field pairing - the one two steps back (same field
+                 * parity). On the very first frame both buffers are empty
+                 * and the current sample becomes its own reference. */
+				const uint8_t prev =
+					have_prev_ ? (field_pairing && have_prev2_ ? prev2_[idx] : prev_[idx]) : cur;
 				const uint32_t d = (cur > prev) ? (cur - prev) : (prev - cur);
 				sum += d;
 				if (d >= pixel_threshold) {
 					++changed;
 					row_changed = true;
 				}
-				prev_[idx] = cur;
+				if (!field_pairing)
+					prev_[idx] = cur; /* paired mode shifts after the pass */
 				cur_grid_[idx] = cur;
 				++cnt;
 				++idx;
@@ -138,6 +159,80 @@ public:
 		}
 
 		have_prev_ = true;
+		if (field_pairing) {
+			/* prev_ still holds frame N-1 (not written in the loop): make it
+             * the new prev2_ (frame N-2 reference for the next pass) and
+             * store the current frame into prev_. */
+			prev2_ = prev_;
+			prev_ = cur_grid_;
+			have_prev2_ = true;
+		}
+
+		/* Interpolation detection: shift the 3-frame ring and evaluate the
+         * middle frame (one-frame lag). A motion-adaptive deinterlacer
+         * outputs genuine game frames interleaved with blends; the blends
+         * sit at the mean of their neighbours, genuine frames do not.
+         * A fixed threshold cannot separate them (their fit-error ranges
+         * overlap), so a genuine frame is instead detected as a LOCAL
+         * MAXIMUM of the fit-error series: at 25 fps on a 60 Hz carrier
+         * the genuine frames pop above the interpolated neighbours.
+         * Decision lags one more frame (need the NEXT fit error to
+         * confirm the peak). */
+		if (interp_detect) {
+			g0_ = std::move(g1_);
+			g1_ = std::move(g2_);
+			g2_ = cur_grid_; /* copy: tear roll below still needs it */
+			have_g0_ = have_g1_;
+			have_g1_ = have_g2_;
+			have_g2_ = true;
+			if (have_g0_ && have_g1_ && have_g2_) {
+				uint64_t acc = 0;
+				uint64_t bad = 0; /* samples far from the neighbour mean */
+				uint64_t mov = 0; /* samples where the neighbours differ */
+				uint64_t bad_mov = 0;
+				for (size_t i = 0; i < n; ++i) {
+					const int mid = g1_[i];
+					const int avg = ((int)g0_[i] + (int)g2_[i] + 1) >> 1;
+					const int d = mid > avg ? mid - avg : avg - mid;
+					acc += (uint64_t)d;
+					if (d > 2) {
+						++bad;
+						/* neighbour difference: genuine motion region */
+						const int dn = g0_[i] > g2_[i] ? g0_[i] - g2_[i] : g2_[i] - g0_[i];
+						if (dn > 2)
+							++bad_mov;
+					}
+					if (g0_[i] != g2_[i])
+						++mov;
+				}
+				interp_err_ = n ? (double)acc / (double)n : 0.0;
+				/* Fraction of samples that deviate from the neighbour mean
+                 * INSIDE motion regions. The plain mean is dominated by the
+                 * static background, so a genuine new game frame stands out
+                 * only where the neighbours actually differ. */
+				interp_frac_ = mov ? (double)bad_mov / (double)mov : 0.0;
+				interp_bad_ = n ? (double)bad / (double)n : 0.0;
+			}
+			/* Peak detection on the motion-region deviation fraction. The
+             * value of the frame two steps back is now final (both
+             * neighbours known). err3_ = frac[N-2], err2_ = frac[N-1],
+             * err1_ = frac[N]. A genuine new game frame deviates from the
+             * neighbour mean inside motion regions (high fraction); the
+             * interpolated frames sit close to the mean (low fraction). */
+			err3_ = err2_;
+			err2_ = err1_;
+			err1_ = interp_frac_;
+			if (have_err2_ && have_err3_) {
+				/* Candidate frame = err2_ (frame N-1): peak if strictly
+                 * above both neighbours and above the noise floor. */
+				interp_peak_ = (err2_ > err3_) && (err2_ >= err1_) && (err2_ > interp_threshold_);
+			} else {
+				interp_peak_ = false;
+			}
+			have_err2_ = have_err1_;
+			have_err3_ = have_err2_;
+			have_err1_ = true;
+		}
 
 		const double chg = cnt ? (double)changed / (double)cnt : 0.0;
 		const double md = cnt ? (double)sum / (double)cnt : 0.0;
@@ -146,7 +241,10 @@ public:
 		*changed_ratio = chg;
 		*mean_diff = md;
 		*changed_band_frac = band;
-		*is_new = chg > sensitivity;
+		if (interp_detect)
+			*is_new = interp_peak_;
+		else
+			*is_new = chg > sensitivity;
 
 		/* Motion-compensated tear analysis on the PREVIOUS frame (the
          * current frame is its temporal neighbour). The tear LINE is the
@@ -162,12 +260,26 @@ public:
 		return chg;
 	}
 
+	/* Last interpolation fit error (mean |mid - (left+right)/2|), or -1
+     * until three frames have accumulated. Exposed for diagnostics. */
+	double interp_err() const { return interp_err_; }
+	double interp_frac() const { return interp_frac_; }
+
 	void reset()
 	{
 		prev_.clear();
+		prev2_.clear();
 		cur_grid_.clear();
 		prev_grid_.clear();
+		g0_.clear();
+		g1_.clear();
+		g2_.clear();
 		have_prev_ = false;
+		have_prev2_ = false;
+		have_g0_ = have_g1_ = have_g2_ = false;
+		have_err1_ = have_err2_ = have_err3_ = false;
+		interp_peak_ = false;
+		interp_frac_ = interp_bad_ = 0.0;
 		prev_w_ = prev_h_ = prev_step_ = 0;
 	}
 
@@ -297,12 +409,29 @@ private:
 	}
 
 	std::vector<uint8_t> prev_;
+	std::vector<uint8_t> prev2_;     /* two frames back (field pairing)     */
 	std::vector<uint8_t> cur_grid_;  /* sampled grid of the current frame  */
 	std::vector<uint8_t> prev_grid_; /* sampled grid of the previous frame  */
+	/* Interpolation detection (motion-adaptive deinterlacers): a ring of
+     * the last three sampled grids. Frame N is a genuine new game frame
+     * when it does NOT fit between its neighbours (interp error high);
+     * interpolated frames sit almost exactly at the neighbours' mean. */
+	std::vector<uint8_t> g0_, g1_, g2_;
+	bool have_g0_ = false;
+	bool have_g1_ = false;
+	bool have_g2_ = false;
+	double interp_err_ = -1.0;                    /* fit error of the middle frame  */
+	double interp_frac_ = 0.0;                    /* deviation fraction in motion    */
+	double interp_bad_ = 0.0;                     /* global deviation fraction      */
+	double interp_threshold_ = 0.75;              /* noise floor for peak detection  */
+	double err1_ = 0.0, err2_ = 0.0, err3_ = 0.0; /* fit-error series */
+	bool have_err1_ = false, have_err2_ = false, have_err3_ = false;
+	bool interp_peak_ = false; /* frame N-1 was a genuine peak     */
 	uint32_t prev_w_ = 0;
 	uint32_t prev_h_ = 0;
 	uint32_t prev_step_ = 0;
 	bool have_prev_ = false;
+	bool have_prev2_ = false;
 };
 
 } // namespace fsx

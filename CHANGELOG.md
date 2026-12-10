@@ -5,6 +5,62 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.8] — 2026-12-10
+
+### Added
+
+- **PS2 preset ("Retro / PS2 (RetroTink)")** — one click applies the
+  detection values verified on PS2 through a RetroTink 4K capture chain
+  (sensitivity 0.0005, pixel threshold 4, sample step 8). **PS2 support
+  is experimental and not guaranteed to be exact**: it read every tested
+  title correctly (see the table below), but other games, upscalers or
+  chain layouts may still misread — treat the number as a strong hint
+  rather than a measurement.
+- **Field pairing** — for interlaced sources the analyzer compares frame
+  N against N-2 (same field parity) instead of N-1, so alternating field
+  pairs are no longer counted as new frames (previously a false 50/60 Hz
+  pole-rate reading on 25 fps interlaced content).
+- **Interpolation detection (BETA)** — detects motion-adaptive
+  interpolation as produced by the RetroTink 4K upscaler. An
+  interpolated frame sits almost exactly at the mean of its two
+  neighbours (low fit error), while a genuine frame "pops" above that
+  mean; the detector finds those peaks and counts only genuine frames.
+  **This only works with a RetroTink 4K with motion adaptive enabled** —
+  the interpolator emits 60 unique frames, so without this detector any
+  classic frame-diff counter reads a flat 60 regardless of the real
+  game rate.
+- Preset pickers (combo boxes) for sensitivity, pixel threshold and
+  sample step with verified values; aliased presets (identical values)
+  keep the last selected label instead of flipping to the primary one.
+- Standalone `Show frametime (ms) line` toggle (replaces the embedded
+  frametime in the old window line).
+
+### Changed
+
+- **Analysis moved to a dedicated worker thread.** The frame analysis
+  used to run on the OBS video thread; slow analysis (e.g. full
+  sampling on 4K) throttled the whole render pipeline to ~30 fps and
+  falsified every reading (the OBS status bar dropped from 60/60). Now
+  `filter_video` only copies the luma plane into a queue and all
+  analysis, counting and publishing happen on the worker, which
+  naturally drops frames when it cannot keep up.
+- **PS2 preset values changed from full sampling (0.0001 / pixel 1 /
+  step 1, ~33-78 ms per frame, CPU-bound) to the Modern values
+  (0.0005 / pixel 4 / step 8, ~0.5 ms per frame)** — identical readings
+  on every tested title, without choking the CPU or the preview.
+- The FPS readout holds the last real measured rate on static scenes
+  (unchanged behaviour, now verified on PS2 content as well).
+
+### Tested on (PS2 → capture card → RetroTink 4K, OBS preview stable 60/60)
+
+| Game | Actual rate | Readout |
+|---|---|---|
+| Tekken 5 | 60 fps | 60 |
+| Genji (PAL) | 60 fps | 60 |
+| Devil May Cry (PAL) | 50 fps | 50 |
+| 24: The Game | 30 fps | 30 |
+| Shadow of the Colossus | 20 fps | 20 |
+
 ## [0.9.7] — 2026-12-09
 
 ### Added
