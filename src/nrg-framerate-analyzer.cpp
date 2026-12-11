@@ -69,7 +69,7 @@
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.8"
+#define NRG_FA_VERSION "0.9.9"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
@@ -171,7 +171,7 @@ struct nrg_fa_filter {
 	int font_size = 20;
 	uint32_t font_flags = 0;     /* OBS_FONT_BOLD | OBS_FONT_ITALIC */
 	std::string graph_font_face; /* graph captions (own font)       */
-	int graph_font_size = 0;     /* 0 = derive from font_size * 3/4 */
+	int graph_font_size = 0;     /* 0 = fixed default 15 (no inherit) */
 	uint32_t graph_font_flags = 0;
 	uint32_t text_color = 0xFFFFFFFF; /* 0xAABBGGRR */
 	uint32_t bg_color = 0xFF000000;   /* RGB only; alpha comes from opacity */
@@ -565,7 +565,9 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_default_bool(s, "show_newdup", false);
 
 	/* Font default: the tuned look is Impact 20. Stored as an OBS font
-     * object so the font picker shows it on a fresh instance. */
+     * object so the font picker shows it on a fresh instance. The graph
+     * caption font gets its own independent default (Impact 15) so the
+     * two never share a size. */
 	obs_data_t *font = obs_data_create();
 	obs_data_set_string(font, "face", "Impact");
 	obs_data_set_string(font, "style", "Regular");
@@ -573,6 +575,13 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_int(font, "flags", 0);
 	obs_data_set_default_obj(s, "font", font);
 	obs_data_release(font);
+	obs_data_t *gfont = obs_data_create();
+	obs_data_set_string(gfont, "face", "Impact");
+	obs_data_set_string(gfont, "style", "Regular");
+	obs_data_set_int(gfont, "size", 15);
+	obs_data_set_int(gfont, "flags", 0);
+	obs_data_set_default_obj(s, "font_graph", gfont);
+	obs_data_release(gfont);
 }
 
 /* Signal presets: apply tuned detection values for a signal family. */
@@ -670,9 +679,27 @@ static bool nrg_fa_detect_modified(obs_properties_t *props, obs_property_t *p, o
 	return true;
 }
 
-static obs_properties_t *nrg_fa_properties(void *unused)
+/* "Apply preset" button: re-applies the preset selected in the combo
+ * without closing the dialog. The combo applies on change too, but a
+ * manual edit of any slider flips the combo back to Custom — the button
+ * makes re-applying the chosen preset explicit. get_properties receives
+ * the filter's private data (context.data), so the button's priv is the
+ * nrg_fa_filter; the live settings come from f->context. */
+static bool nrg_fa_apply_preset_clicked(obs_properties_t *props, obs_property_t *property, void *data)
 {
-	(void)unused;
+	nrg_fa_filter *f = (nrg_fa_filter *)data;
+	if (!f || !f->context)
+		return false;
+	obs_data_t *settings = obs_source_get_settings(f->context);
+	if (!settings)
+		return false;
+	const bool changed = nrg_fa_preset_modified(props, property, settings);
+	obs_data_release(settings);
+	return changed;
+}
+
+static obs_properties_t *nrg_fa_properties(void *data)
+{
 	obs_properties_t *p = obs_properties_create();
 
 	/* --- Detection --- */
@@ -680,11 +707,21 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	obs_property_t *preset = obs_properties_add_list(g_det, "signal_preset", "Signal preset", OBS_COMBO_TYPE_LIST,
 							 OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
-	obs_property_list_add_int(preset, "Modern / progressive (PS5-class)", SIG_PRESET_MODERN);
-	obs_property_list_add_int(preset, "Retro / interlaced (PS3-class)", SIG_PRESET_RETRO);
-	obs_property_list_add_int(preset, "Retro / dark scenes (PS3-class)", SIG_PRESET_RETRO_DARK);
-	obs_property_list_add_int(preset, "Retro / PS2 (RetroTink)", SIG_PRESET_PS2);
+	obs_property_list_add_int(preset, "Modern / PS5 (0.0005 / px 4 / step 8)", SIG_PRESET_MODERN);
+	obs_property_list_add_int(preset, "Retro / PS3 (0.0002 / px 40 / step 3)", SIG_PRESET_RETRO);
+	obs_property_list_add_int(preset, "Retro / dark scenes (0.0002 / px 12 / step 3)", SIG_PRESET_RETRO_DARK);
+	obs_property_list_add_int(preset, "Retro / PS2 RetroTink (0.0005 / px 4 / step 8)", SIG_PRESET_PS2);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
+	obs_property_set_long_description(
+		preset, "One-click tuned detection values for a signal family. Choosing a preset "
+			"applies its values to the options below; manually editing any option "
+			"switches back to Custom.\n"
+			"- Modern / PS5: clean progressive HDMI (0.0005 / px 4 / step 8).\n"
+			"- Retro / PS3: interlaced 480i/576i capture chain (0.0002 / px 40 / step 3).\n"
+			"- Retro / dark scenes: as Retro with a lower pixel threshold (12) for dark titles.\n"
+			"- Retro / PS2 RetroTink: verified on PS2 through a RetroTink 4K chain "
+			"(0.0005 / px 4 / step 8).");
+	obs_properties_add_button2(g_det, "preset_apply", "Apply preset", nrg_fa_apply_preset_clicked, data);
 	/* Sensitivity was a 0..0.05 slider: too fine to drag (0.00025 per px,
      * looks dead). A combo with the useful fractions (preset values and
      * user-tested ones included) is clickable and unambiguous. Values at
@@ -714,14 +751,50 @@ static obs_properties_t *nrg_fa_properties(void *unused)
 	const int step_vals[] = {1, 2, 3, 4, 8, 16, 32};
 	for (int v : step_vals)
 		obs_property_list_add_int(step, std::to_string(v).c_str(), v);
+	obs_property_set_long_description(sens,
+					  "Fraction of sampled pixels whose luma must change between frames for the "
+					  "frame to count as NEW. Lower = more sensitive (detects small motion, but "
+					  "capture-card noise can be read as motion); higher = stricter (may miss "
+					  "real motion on very dark scenes). Retro presets use 0.0002, "
+					  "Modern/PS2 use 0.0005.");
+	obs_property_set_long_description(pix,
+					  "Minimum luma difference (0-255) for a sampled pixel to count as changed. "
+					  "Higher values ignore faint noise but can reject real motion in dark "
+					  "scenes, where luma is compressed near zero (Retro Dark uses 12, "
+					  "bright-scene Retro uses 40).");
+	obs_property_set_long_description(step,
+					  "Distance between sampled pixels on both axes. 1 = full sampling "
+					  "(~30+ ms/frame on 4K; use only for hard cases). 8 = light "
+					  "(~0.5 ms/frame; reads 20/30/50/60 fps correctly on the tested chains).");
 	obs_property_set_modified_callback(sens, nrg_fa_detect_modified);
 	obs_property_set_modified_callback(pix, nrg_fa_detect_modified);
 	obs_property_set_modified_callback(step, nrg_fa_detect_modified);
-	obs_properties_add_int(g_det, "update_interval", "Update interval (s)", 1, 10, 1);
-	obs_properties_add_bool(g_det, "reliability_check", "Reliability check");
-	obs_properties_add_bool(g_det, "field_pairing", "Field pairing (interlaced BOB: compare every 2nd frame)");
-	obs_properties_add_bool(g_det, "interp_detect", "Interpolation detection (motion-adaptive deinterlacer)");
-	obs_properties_add_float_slider(g_det, "interp_threshold", "Interpolation threshold (luma)", 0.1, 4.0, 0.05);
+	obs_property_t *upd = obs_properties_add_int(g_det, "update_interval", "Update interval (s)", 1, 10, 1);
+	obs_property_set_long_description(upd, "How often the overlay readout and the log line are refreshed. "
+					       "1 s is the liveliest; higher values smooth the displayed rate.");
+	obs_property_t *rel = obs_properties_add_bool(g_det, "reliability_check", "Reliability check");
+	obs_property_set_long_description(rel, "Reserved for future use: intended to compare the measured rate against "
+					       "the OBS status bar (a valid measurement needs the preview at a stable "
+					       "60/60). Currently has no effect on analysis.");
+	obs_property_t *fp = obs_properties_add_bool(g_det, "field_pairing",
+						     "Field pairing (interlaced BOB: compare every 2nd frame)");
+	obs_property_set_long_description(fp, "Compare frame N with frame N-2 (same field parity) instead of N-1. "
+					      "Use for interlaced sources deinterlaced with BOB: alternating fields "
+					      "otherwise look like the 50/60 Hz pole rate instead of the real 25 fps. "
+					      "Auto-enabled by the Retro/PS3 presets.");
+	obs_property_t *idp = obs_properties_add_bool(g_det, "interp_detect",
+						      "Interpolation detection (motion-adaptive deinterlacer)");
+	obs_property_set_long_description(idp, "Detect motion-adaptive interpolation as produced by a RetroTink 4K "
+					       "upscaler with motion adaptive enabled. An interpolated frame sits "
+					       "almost exactly between its neighbours (low fit error); a genuine frame "
+					       "pops above that mean. Only genuine frames are counted. Without this, "
+					       "the interpolator emits 60 unique frames and any classic frame-diff "
+					       "counter reads a flat 60 regardless of the real game rate.");
+	obs_property_t *itp = obs_properties_add_float_slider(g_det, "interp_threshold",
+							      "Interpolation threshold (luma)", 0.1, 4.0, 0.05);
+	obs_property_set_long_description(itp, "Luma fit-error noise floor for interpolation peak detection "
+					       "(0.1-4.0, default 0.75). Raise if genuine frames are missed; lower "
+					       "if interpolated frames are counted as new.");
 	obs_properties_add_group(p, "grp_detection", "Detection", OBS_GROUP_NORMAL, g_det);
 
 	/* --- Text overlay --- */
@@ -1380,11 +1453,13 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 	font.setBold((f->font_flags & OBS_FONT_BOLD) != 0);
 	font.setItalic((f->font_flags & OBS_FONT_ITALIC) != 0);
 	QFontMetrics fm(font);
-	/* Graph captions use their own font when configured; empty face or
-     * zero size falls back to a 3/4-scale copy of the FPS stats font. */
-	const std::string &gface = f->graph_font_face.empty() ? f->font_face : f->graph_font_face;
-	const int gsize = f->graph_font_size > 0 ? f->graph_font_size : std::max(9, f->font_size * 3 / 4);
-	const uint32_t gflags = f->graph_font_size > 0 ? f->graph_font_flags : f->font_flags;
+	/* Graph captions use their own font, always independent of the FPS
+     * stats font: empty face / zero size fall back to fixed defaults
+     * (Impact 15), never to a scaled copy of the stats font. Changing
+     * the stats font must not resize the graphs and vice versa. */
+	const std::string &gface = f->graph_font_face.empty() ? "Impact" : f->graph_font_face;
+	const int gsize = f->graph_font_size > 0 ? f->graph_font_size : 15;
+	const uint32_t gflags = f->graph_font_size > 0 ? f->graph_font_flags : 0;
 	QFont sfont(QString::fromStdString(gface), gsize);
 	sfont.setBold((gflags & OBS_FONT_BOLD) != 0);
 	sfont.setItalic((gflags & OBS_FONT_ITALIC) != 0);

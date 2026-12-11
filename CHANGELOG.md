@@ -5,6 +5,30 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.9] — 2026-12-11
+
+### Added
+
+- **Tooltips on every Detection option** (hover the setting name): what
+  the value does, which preset uses it, and what to expect. Covers the
+  signal preset, detection threshold, pixel threshold, sampling step,
+  update interval, reliability check, field pairing, interpolation
+  detection and the interpolation threshold.
+- **"Apply preset" button** next to the signal preset combo: re-applies
+  the selected preset without closing the dialog. Selecting a preset in
+  the combo still applies immediately; this button makes re-applying
+  explicit after manual edits flipped the combo back to Custom.
+- Preset combo labels now show their exact values, e.g.
+  `Modern / PS5 (0.0005 / px 4 / step 8)`.
+
+### Fixed
+
+- **Stats and graph fonts are now fully independent.** The graph caption
+  font previously fell back to a 3/4-scale copy of the FPS stats font
+  when unset, so changing the stats font size silently resized the graph
+  captions too (but not vice versa). The graph font now has its own
+  fixed default (Impact 15) and never inherits from the stats font.
+
 ## [0.9.8] — 2026-12-10
 
 ### Added
