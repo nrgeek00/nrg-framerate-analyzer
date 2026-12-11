@@ -69,7 +69,7 @@
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.9"
+#define NRG_FA_VERSION "0.9.10"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
@@ -591,6 +591,8 @@ enum signal_preset_e {
 	SIG_PRESET_RETRO = 2,      /* PS3-class: interlaced legacy signal */
 	SIG_PRESET_RETRO_DARK = 3, /* PS3-class: very dark scenes        */
 	SIG_PRESET_PS2 = 4,        /* PS2-class: full sampling, max sens  */
+	SIG_PRESET_XBOX = 5,       /* OG Xbox 480p: noisy analog capture  */
+	SIG_PRESET_DREAMCAST = 6,  /* Dreamcast VGA: analog RGB, 31 kHz    */
 };
 
 /* User-verified per family (Akari ground truth on PS3):
@@ -640,6 +642,26 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 		obs_data_set_int(settings, "sample_step", 8);
 		obs_data_set_bool(settings, "field_pairing", false);
 		obs_data_set_bool(settings, "interp_detect", false);
+	} else if (preset == SIG_PRESET_XBOX) {
+		/* OG Xbox 480p through a capture card: the analog chain adds
+         * A/D noise that the Modern threshold (0.0005) counts as motion.
+         * 0.01 is far above the noise floor yet below real motion, and
+         * the 4/8 sampling keeps the 4K pass light (~0.5 ms/frame). */
+		obs_data_set_double(settings, "sensitivity", (double)0.01f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
+		obs_data_set_bool(settings, "interp_detect", false);
+	} else if (preset == SIG_PRESET_DREAMCAST) {
+		/* Dreamcast VGA (480p RGB over the VGA box, 31 kHz): clean RGB
+         * but still an analog chain, so the noise floor sits between the
+         * Xbox preset (0.01) and Modern (0.0005); 0.02 is safely above
+         * the A/D noise while real motion passes. */
+		obs_data_set_double(settings, "sensitivity", (double)0.02f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
+		obs_data_set_bool(settings, "interp_detect", false);
 	}
 	return true;
 }
@@ -668,6 +690,10 @@ static int nrg_fa_match_preset(obs_data_t *settings)
 		return SIG_PRESET_RETRO;
 	if (std::abs(sens - 0.0002) < e && pix == 12 && step == 3)
 		return SIG_PRESET_RETRO_DARK;
+	if (std::abs(sens - 0.01) < e && pix == 4 && step == 8)
+		return SIG_PRESET_XBOX;
+	if (std::abs(sens - 0.02) < e && pix == 4 && step == 8)
+		return SIG_PRESET_DREAMCAST;
 	return SIG_PRESET_CUSTOM;
 }
 
@@ -711,6 +737,8 @@ static obs_properties_t *nrg_fa_properties(void *data)
 	obs_property_list_add_int(preset, "Retro / PS3 (0.0002 / px 40 / step 3)", SIG_PRESET_RETRO);
 	obs_property_list_add_int(preset, "Retro / dark scenes (0.0002 / px 12 / step 3)", SIG_PRESET_RETRO_DARK);
 	obs_property_list_add_int(preset, "Retro / PS2 RetroTink (0.0005 / px 4 / step 8)", SIG_PRESET_PS2);
+	obs_property_list_add_int(preset, "OG Xbox 480p (0.01 / px 4 / step 8)", SIG_PRESET_XBOX);
+	obs_property_list_add_int(preset, "Dreamcast VGA (0.02 / px 4 / step 8)", SIG_PRESET_DREAMCAST);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
 	obs_property_set_long_description(
 		preset, "One-click tuned detection values for a signal family. Choosing a preset "
@@ -720,7 +748,10 @@ static obs_properties_t *nrg_fa_properties(void *data)
 			"- Retro / PS3: interlaced 480i/576i capture chain (0.0002 / px 40 / step 3).\n"
 			"- Retro / dark scenes: as Retro with a lower pixel threshold (12) for dark titles.\n"
 			"- Retro / PS2 RetroTink: verified on PS2 through a RetroTink 4K chain "
-			"(0.0005 / px 4 / step 8).");
+			"(0.0005 / px 4 / step 8).\n"
+			"- OG Xbox 480p: analog capture chain with A/D noise (0.01 / px 4 / step 8).\n"
+			"- Dreamcast VGA: 480p RGB over the VGA box, 31 kHz analog chain "
+			"(0.02 / px 4 / step 8).");
 	obs_properties_add_button2(g_det, "preset_apply", "Apply preset", nrg_fa_apply_preset_clicked, data);
 	/* Sensitivity was a 0..0.05 slider: too fine to drag (0.00025 per px,
      * looks dead). A combo with the useful fractions (preset values and

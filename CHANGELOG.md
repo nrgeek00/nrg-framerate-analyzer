@@ -5,6 +5,42 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.10] — 2026-12-11
+
+### Added
+
+- **"OG Xbox 480p" signal preset** (sensitivity 0.01, pixel threshold 4,
+  sample step 8): for original Xbox 480p through an analog capture
+  chain. The A/D noise of the analog conversion is far below the 0.01
+  threshold (so it is not counted as motion), while real motion still
+  passes; the 4/8 sampling keeps the 4K analysis pass light
+  (~0.5 ms/frame).
+
+### Tested on (OG Xbox 480p → capture card)
+
+| Game | Actual rate | Readout |
+|---|---|---|
+| Burnout Paradise | 60 fps | 60 |
+| Burnout Paradise (impact time) | 30 fps | 30 |
+| Black | 30 fps | 30 |
+| Call of Duty: Big Red One | 30 fps | 30 |
+| Soulcalibur II | 60 fps | 60 |
+
+- **"Dreamcast VGA" signal preset** (sensitivity 0.02, pixel threshold 4,
+  sample step 8): for Dreamcast 480p RGB over the VGA box (31 kHz). The
+  analog RGB chain has a lower noise floor than a composite/SCART chain
+  but still above a clean HDMI signal, so the threshold sits between the
+  OG Xbox preset (0.01) and Modern (0.0005).
+
+### Tested on (Dreamcast VGA → capture card)
+
+| Game | Actual rate | Readout |
+|---|---|---|
+| Soulcalibur | 60 fps | 60 |
+| Sega Rally 2 | 30 fps | 30 |
+| Shenmue II | 30 fps | 30 |
+| Dead or Alive 2 | 60 fps | 60 |
+
 ## [0.9.9] — 2026-12-11
 
 ### Added
