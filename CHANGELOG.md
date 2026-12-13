@@ -5,6 +5,29 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.12] — 2026-12-13
+
+### Added
+
+- **FPS counter smoothing** — optional EMA averaging for the corner FPS
+  readout (FPS counter smoothing slider, 1..10 s, default 1 = off). The
+  raw readout is the 1 s window rate, which jumps by 1-2 fps between
+  windows because frames land unevenly inside each 1 s bucket (e.g.
+  29.76 then 31.43 at a real 30 fps). Values above 1 s average those
+  jumps into a stable number; higher = steadier but slower to react to
+  real rate changes. The graphs and the log line are unaffected.
+
+## [0.9.11] — 2026-12-12
+
+### Added
+
+- **Separate stats-text refresh rate** — the FPS / ms numbers in the
+  corner now repaint at their own rate (Stats text refresh rate, 1..30
+  fps, default 4), independent of the graphs. The graphs keep the
+  existing Graph refresh rate (10/30/60 fps). Previously one setting
+  repainted everything, so at 30 fps the corner numbers flickered too
+  fast to read; now each can be tuned separately.
+
 ## [0.9.10] — 2026-12-11
 
 ### Added

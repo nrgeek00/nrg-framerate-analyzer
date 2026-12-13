@@ -69,7 +69,7 @@
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.10"
+#define NRG_FA_VERSION "0.9.12"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
@@ -200,6 +200,14 @@ struct nrg_fa_filter {
 	double last_frametime_ms = 0.0;
 	double last_ft_hist = 0.0;
 	double ema_fps = 0.0;
+	/* Optional smoothing of the displayed corner FPS: an exponential
+     * moving average over the 1 s window rate, with a configurable time
+     * constant (1 s = effectively off). The raw window rate jumps by
+     * ~1-2 fps between windows (frames land unevenly inside each 1 s
+     * bucket), which some users find distracting. */
+	double smooth_fps = 0.0;
+	uint64_t last_smooth_ns = 0;
+	int fps_smooth_s = 1; /* EMA time constant in seconds (1..10)  */
 	std::vector<double> fps_hist;
 	std::vector<double> ft_hist;
 	std::vector<uint8_t> tear_hist;     /* aligned with ft_hist     */
@@ -244,7 +252,8 @@ struct nrg_fa_filter {
 	QImage repaint_text_img;
 	QImage repaint_fps_img;
 	QImage repaint_ft_img;
-	int overlay_fps = 30; /* overlay refresh rate (10/30/60)   */
+	int overlay_fps = 30; /* graph refresh rate (10/30/60)   */
+	int stats_fps = 4;   /* stats text refresh rate (1..30)  */
 	gs_effect_t *draw_effect = nullptr;
 	gs_technique_t *draw_tech = nullptr;
 	gs_eparam_t *draw_image = nullptr;
@@ -329,6 +338,8 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 	f->tear_dump_left = (int)obs_data_get_int(s, "tear_dump_limit");
 	f->timing_dump = obs_data_get_bool(s, "timing_dump");
 	f->overlay_fps = (int)obs_data_get_int(s, "overlay_fps");
+	f->stats_fps = (int)obs_data_get_int(s, "stats_fps");
+	f->fps_smooth_s = (int)obs_data_get_int(s, "fps_smooth_s");
 	f->bypass_render = obs_data_get_bool(s, "bypass_render");
 	f->show_fps_graph = obs_data_get_bool(s, "show_fps_graph");
 	f->show_ft_graph = obs_data_get_bool(s, "show_ft_graph");
@@ -364,6 +375,16 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 		f->sample_step = 1;
 	if (f->update_interval < 1)
 		f->update_interval = 1;
+	if (f->overlay_fps != 10 && f->overlay_fps != 30 && f->overlay_fps != 60)
+		f->overlay_fps = 30;
+	if (f->stats_fps < 1)
+		f->stats_fps = 1;
+	if (f->stats_fps > 30)
+		f->stats_fps = 30;
+	if (f->fps_smooth_s < 1)
+		f->fps_smooth_s = 1;
+	if (f->fps_smooth_s > 10)
+		f->fps_smooth_s = 10;
 	if (f->pixel_threshold < 1)
 		f->pixel_threshold = 1;
 	if (f->sensitivity < 0.0)
@@ -421,27 +442,51 @@ static const char *nrg_fa_get_name(void *data)
 	return obs_module_text("NRGFramerateAnalyzer.Name");
 }
 
-static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs);
+static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs);
 
 /* Background overlay repaint loop: all QPainter work happens here, off
  * the OBS render thread, so large graph surfaces cannot stall the video
- * pipeline (the root cause of the preview/recording stutter). Refresh
- * rate is configurable (10/30/60 fps); the render thread just uploads
- * the finished QImages. */
+ * pipeline (the root cause of the preview/recording stutter). The two
+ * surfaces refresh independently: graphs at overlay_fps (10/30/60), the
+ * corner stats text at stats_fps (1..30, default 4 - slow enough to be
+ * readable). The render thread just uploads the finished QImages. */
 static void nrg_fa_repaint_loop(nrg_fa_filter *f)
 {
+	auto next_graphs = std::chrono::steady_clock::now();
+	auto next_text = std::chrono::steady_clock::now();
 	for (;;) {
 		int hz = f->overlay_fps;
 		if (hz != 60 && hz != 30)
 			hz = 10;
-		std::this_thread::sleep_for(std::chrono::milliseconds(1000 / hz));
-		if (f->repaint_stop.load())
-			break;
-		{
-			std::lock_guard<std::mutex> lk(f->repaint_mtx);
-			nrg_fa_repaint(f, true);
+		int thz = f->stats_fps;
+		if (thz < 1)
+			thz = 1;
+		if (thz > 30)
+			thz = 30;
+
+		const auto now = std::chrono::steady_clock::now();
+		bool do_graphs = now >= next_graphs;
+		bool do_text = now >= next_text;
+		if (do_graphs)
+			next_graphs = now + std::chrono::milliseconds(1000 / hz);
+		if (do_text)
+			next_text = now + std::chrono::milliseconds(1000 / thz);
+
+		if (do_graphs || do_text) {
+			if (f->repaint_stop.load())
+				break;
+			{
+				std::lock_guard<std::mutex> lk(f->repaint_mtx);
+				nrg_fa_repaint(f, do_text, do_graphs);
+			}
+			f->repaint_dirty.store(true);
 		}
-		f->repaint_dirty.store(true);
+
+		/* Sleep until the nearer of the two next deadlines. */
+		const auto wake = std::min(next_graphs, next_text);
+		const auto remain = wake - std::chrono::steady_clock::now();
+		if (remain > std::chrono::milliseconds(0))
+			std::this_thread::sleep_for(remain);
 	}
 }
 
@@ -557,6 +602,8 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "tear_dump_limit", 20);
 	obs_data_set_default_bool(s, "timing_dump", false);
 	obs_data_set_default_int(s, "overlay_fps", 30);
+	obs_data_set_default_int(s, "stats_fps", 4);
+	obs_data_set_default_int(s, "fps_smooth_s", 1);
 	obs_data_set_default_bool(s, "bypass_render", false);
 	obs_data_set_default_bool(s, "show_fps_graph", true);
 	obs_data_set_default_bool(s, "show_ft_graph", true);
@@ -942,7 +989,19 @@ static obs_properties_t *nrg_fa_properties(void *data)
 				"~5 s of arrivals, log line with gap buckets)");
 	obs_properties_add_group(p, "grp_timing", "Frame timing (debug)", OBS_GROUP_NORMAL, g_timing);
 
-	obs_properties_add_int(p, "overlay_fps", "Overlay refresh rate (fps)", 10, 60, 10);
+	obs_properties_add_int(p, "overlay_fps", "Graph refresh rate (fps)", 10, 60, 10);
+	obs_property_t *sfps = obs_properties_add_int(p, "stats_fps", "Stats text refresh rate (fps)", 1, 30, 1);
+	obs_property_set_long_description(
+		sfps, "How often the FPS / ms text in the corner is repainted. "
+		      "The graphs keep their own rate (Graph refresh rate above); "
+		      "lower this if the numbers flicker too fast to read.");
+	obs_property_t *smth = obs_properties_add_int_slider(p, "fps_smooth_s", "FPS counter smoothing (s)", 1, 10, 1);
+	obs_property_set_long_description(
+		smth, "Averages the corner FPS over this many seconds. At 1 s the "
+		      "readout jumps by 1-2 fps between windows (frames land "
+		      "unevenly in each 1 s bucket); higher values smooth those "
+		      "jumps into a stable number at the cost of slower response "
+		      "to real rate changes. 1 = off (raw window rate).");
 
 	return p;
 }
@@ -1216,6 +1275,28 @@ static void nrg_fa_analysis_worker(struct nrg_fa_filter *f)
 				f->hold_win_fps = (double)f->window_counted / elapsed_s;
 			f->pub_win_fps = f->hold_win_fps;
 
+			/* Optional display smoothing (EMA over the window rate).
+             * The raw 1 s window rate jumps ~1-2 fps between windows;
+             * averaging over fps_smooth_s seconds keeps the corner
+             * number stable while still tracking real rate changes. */
+			if (f->fps_smooth_s > 1) {
+				const double dt_s = f->last_smooth_ns
+						    ? (double)(ts - f->last_smooth_ns) / 1000000000.0
+						    : 0.0;
+				f->last_smooth_ns = ts;
+				const double alpha = dt_s / (double)f->fps_smooth_s;
+				if (f->smooth_fps <= 0.0) {
+					f->smooth_fps = f->hold_win_fps;
+				} else if (alpha > 0.0) {
+					f->smooth_fps += (f->hold_win_fps - f->smooth_fps) *
+							 std::min(1.0, alpha);
+				}
+				f->pub_win_fps = f->smooth_fps;
+			} else {
+				f->smooth_fps = 0.0;
+				f->last_smooth_ns = 0;
+			}
+
 			f->fps_hist.push_back(f->ema_fps);
 			f->ft_hist.push_back(f->last_ft_hist);
 			f->tear_hist.push_back(tear_like ? 1 : 0);
@@ -1449,7 +1530,7 @@ static void surface_upload(nrg_fa_filter::surf_t *sf, const QImage &img)
  * graph surfaces are repainted too; the text surface is always repainted.
  * Graph repaint is throttled separately (much slower) because QPainter on
  * the render thread stalls the whole video pipeline. */
-static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
+static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs)
 {
 	double fps;
 	double ft;
@@ -1495,8 +1576,9 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_graphs)
 	sfont.setBold((gflags & OBS_FONT_BOLD) != 0);
 	sfont.setItalic((gflags & OBS_FONT_ITALIC) != 0);
 
-	/* ---- text surface ---- */
-	{
+	/* ---- text surface (corner stats: FPS / ms / chg / counts) ----
+     * Repainted at its own rate (stats_fps), independent of the graphs. */
+	if (with_text) {
 		char l1[64], l2[64], l3[64], l4[64];
 		if (measured) {
 			/* The main FPS readout shows the 1 s window rate (win_fps),
