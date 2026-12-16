@@ -69,7 +69,7 @@
 
 #include "frame-analyzer.hpp"
 
-#define NRG_FA_VERSION "0.9.12"
+#define NRG_FA_VERSION "0.9.21"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("nrg-framerate-analyzer", "en-US")
@@ -164,7 +164,8 @@ struct nrg_fa_filter {
 	bool show_ft_graph = true;
 	bool show_frametime = true; /* standalone frametime (ms) line     */
 	bool show_chg = false;
-	bool show_newdup = false;
+	bool show_newdup = false; /* new | dup counters line            */
+	bool show_tear = false;   /* standalone tear counter line       */
 
 	/* overlay settings */
 	std::string font_face = "Impact"; /* FPS stats text                */
@@ -220,6 +221,8 @@ struct nrg_fa_filter {
 	uint64_t pub_new_total = 0;
 	uint64_t pub_dup_total = 0;
 	uint64_t pub_tear_total = 0;
+	uint64_t pub_tear_pre_ok = 0;  /* cascade: prefilter+full agree */
+	uint64_t pub_tear_pre_rej = 0; /* cascade: prefilter vetoed      */
 	bool pub_measured = false;
 	double pub_chg = 0.0;
 	double pub_win_fps = 0.0;
@@ -352,6 +355,7 @@ static void nrg_fa_load_settings(nrg_fa_filter *f, obs_data_t *s)
 	f->show_frametime = obs_data_get_bool(s, "show_frametime");
 	f->show_chg = obs_data_get_bool(s, "show_chg");
 	f->show_newdup = obs_data_get_bool(s, "show_newdup");
+	f->show_tear = obs_data_get_bool(s, "show_tear");
 
 	obs_data_t *font = obs_data_get_obj(s, "font");
 	if (font) {
@@ -610,6 +614,7 @@ static void nrg_fa_defaults(obs_data_t *s)
 	obs_data_set_default_bool(s, "show_frametime", true);
 	obs_data_set_default_bool(s, "show_chg", false);
 	obs_data_set_default_bool(s, "show_newdup", false);
+	obs_data_set_default_bool(s, "show_tear", false);
 
 	/* Font default: the tuned look is Impact 20. Stored as an OBS font
      * object so the font picker shows it on a fresh instance. The graph
@@ -640,11 +645,14 @@ enum signal_preset_e {
 	SIG_PRESET_PS2 = 4,        /* PS2-class: full sampling, max sens  */
 	SIG_PRESET_XBOX = 5,       /* OG Xbox 480p: noisy analog capture  */
 	SIG_PRESET_DREAMCAST = 6,  /* Dreamcast VGA: analog RGB, 31 kHz    */
+	SIG_PRESET_PS1 = 7,        /* PS1: 240p composite, soft signal    */
 };
 
 /* User-verified per family (Akari ground truth on PS3):
  * - modern/progressive: sensitivity 0.0005, pixel_threshold 4, sample_step 8
- * - retro/interlaced:   sensitivity 0.0002, pixel_threshold 40, sample_step 3
+ * - retro/interlaced:   sensitivity 0.02, pixel_threshold 4, sample_step 8
+ *   (PS3 preset now ships the Dreamcast profile; the old 0.0002/40/3
+ *   values remain available as Retro / dark scenes)
  * NOTE: do NOT call obs_properties_apply_settings here — it re-triggers the
  * property view refresh and this callback, growing the stack until OBS
  * crashes. Just write the values into the settings object; they are saved
@@ -664,12 +672,15 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 		obs_data_set_int(settings, "sample_step", 8);
 		obs_data_set_bool(settings, "field_pairing", false);
 	} else if (preset == SIG_PRESET_RETRO) {
-		obs_data_set_double(settings, "sensitivity", (double)0.0002f);
-		/* 40: bright combat scenes (God of War) add large luma deltas
-         * per field that a lower pixel threshold mistook for new frames */
-		obs_data_set_int(settings, "pixel_threshold", 40);
-		obs_data_set_int(settings, "sample_step", 3);
-		obs_data_set_bool(settings, "field_pairing", true);
+		/* PS3 now ships the Dreamcast profile values (user-verified):
+         * 0.02 sits safely above the A/D noise of the analog chain
+         * while real motion passes, and 4/8 sampling keeps the 4K pass
+         * light. The old 0.0002/40/3 values are kept in RETRO_DARK. */
+		obs_data_set_double(settings, "sensitivity", (double)0.02f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
+		obs_data_set_bool(settings, "interp_detect", false);
 	} else if (preset == SIG_PRESET_RETRO_DARK) {
 		obs_data_set_double(settings, "sensitivity", (double)0.0002f);
 		/* Dark scenes compress luma near zero, so a 40 threshold rejects
@@ -709,6 +720,16 @@ static bool nrg_fa_preset_modified(obs_properties_t *props, obs_property_t *p, o
 		obs_data_set_int(settings, "sample_step", 8);
 		obs_data_set_bool(settings, "field_pairing", false);
 		obs_data_set_bool(settings, "interp_detect", false);
+	} else if (preset == SIG_PRESET_PS1) {
+		/* PS1 (240p composite/SCART): the soft composite signal has a
+         * lower noise floor than the 31 kHz analog chains, so 0.005 sits
+         * between Xbox (0.01) and Modern (0.0005); 4/8 sampling keeps
+         * the pass light. Field pairing off: PS1 240p is progressive. */
+		obs_data_set_double(settings, "sensitivity", (double)0.005f);
+		obs_data_set_int(settings, "pixel_threshold", 4);
+		obs_data_set_int(settings, "sample_step", 8);
+		obs_data_set_bool(settings, "field_pairing", false);
+		obs_data_set_bool(settings, "interp_detect", false);
 	}
 	return true;
 }
@@ -739,8 +760,15 @@ static int nrg_fa_match_preset(obs_data_t *settings)
 		return SIG_PRESET_RETRO_DARK;
 	if (std::abs(sens - 0.01) < e && pix == 4 && step == 8)
 		return SIG_PRESET_XBOX;
-	if (std::abs(sens - 0.02) < e && pix == 4 && step == 8)
-		return SIG_PRESET_DREAMCAST;
+	if (std::abs(sens - 0.005) < e && pix == 4 && step == 8)
+		return SIG_PRESET_PS1;
+	/* Dreamcast and PS3 share the same detection values (the PS3 preset
+     * now ships the Dreamcast profile), so the combo can only be told
+     * apart by what the user last picked: keep it sticky. */
+	if (std::abs(sens - 0.02) < e && pix == 4 && step == 8) {
+		const int cur = (int)obs_data_get_int(settings, "signal_preset");
+		return cur == SIG_PRESET_DREAMCAST ? SIG_PRESET_DREAMCAST : SIG_PRESET_RETRO;
+	}
 	return SIG_PRESET_CUSTOM;
 }
 
@@ -781,24 +809,27 @@ static obs_properties_t *nrg_fa_properties(void *data)
 							 OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(preset, "Custom (sliders below)", SIG_PRESET_CUSTOM);
 	obs_property_list_add_int(preset, "Modern / PS5 (0.0005 / px 4 / step 8)", SIG_PRESET_MODERN);
-	obs_property_list_add_int(preset, "Retro / PS3 (0.0002 / px 40 / step 3)", SIG_PRESET_RETRO);
+	obs_property_list_add_int(preset, "Retro / PS3 (0.02 / px 4 / step 8)", SIG_PRESET_RETRO);
 	obs_property_list_add_int(preset, "Retro / dark scenes (0.0002 / px 12 / step 3)", SIG_PRESET_RETRO_DARK);
 	obs_property_list_add_int(preset, "Retro / PS2 RetroTink (0.0005 / px 4 / step 8)", SIG_PRESET_PS2);
 	obs_property_list_add_int(preset, "OG Xbox 480p (0.01 / px 4 / step 8)", SIG_PRESET_XBOX);
 	obs_property_list_add_int(preset, "Dreamcast VGA (0.02 / px 4 / step 8)", SIG_PRESET_DREAMCAST);
+	obs_property_list_add_int(preset, "PS1 (0.005 / px 4 / step 8)", SIG_PRESET_PS1);
 	obs_property_set_modified_callback(preset, nrg_fa_preset_modified);
 	obs_property_set_long_description(
 		preset, "One-click tuned detection values for a signal family. Choosing a preset "
 			"applies its values to the options below; manually editing any option "
 			"switches back to Custom.\n"
 			"- Modern / PS5: clean progressive HDMI (0.0005 / px 4 / step 8).\n"
-			"- Retro / PS3: interlaced 480i/576i capture chain (0.0002 / px 40 / step 3).\n"
+			"- Retro / PS3: now ships the Dreamcast profile values (0.02 / px 4 / step 8);\n"
+			"  verified to read the PS3 correctly (old 0.0002 / px 40 / step 3 lives in Retro / dark scenes).\n"
 			"- Retro / dark scenes: as Retro with a lower pixel threshold (12) for dark titles.\n"
 			"- Retro / PS2 RetroTink: verified on PS2 through a RetroTink 4K chain "
 			"(0.0005 / px 4 / step 8).\n"
 			"- OG Xbox 480p: analog capture chain with A/D noise (0.01 / px 4 / step 8).\n"
 			"- Dreamcast VGA: 480p RGB over the VGA box, 31 kHz analog chain "
-			"(0.02 / px 4 / step 8).");
+			"(0.02 / px 4 / step 8).\n"
+			"- PS1: 240p composite/SCART, soft signal (0.005 / px 4 / step 8).");
 	obs_properties_add_button2(g_det, "preset_apply", "Apply preset", nrg_fa_apply_preset_clicked, data);
 	/* Sensitivity was a 0..0.05 slider: too fine to drag (0.00025 per px,
      * looks dead). A combo with the useful fractions (preset values and
@@ -897,7 +928,8 @@ static obs_properties_t *nrg_fa_properties(void *data)
 	obs_properties_add_int(g_txt, "offset_y", "Offset Y (px)", 0, 200, 1);
 	obs_properties_add_bool(g_txt, "show_frametime", "Show frametime (ms) line");
 	obs_properties_add_bool(g_txt, "show_chg", "Show 'chg %' (changed-pixel ratio) line");
-	obs_properties_add_bool(g_txt, "show_newdup", "Show 'new | dup | tear' counters line");
+	obs_properties_add_bool(g_txt, "show_newdup", "Show 'new frames / duplicate frames' line");
+	obs_properties_add_bool(g_txt, "show_tear", "Show tearing counter line");
 	obs_properties_add_group(p, "grp_text", "Text overlay", OBS_GROUP_NORMAL, g_txt);
 
 	/* --- Framerate (FPS) graph --- */
@@ -1267,6 +1299,8 @@ static void nrg_fa_analysis_worker(struct nrg_fa_filter *f)
 			f->pub_new_total = f->new_total;
 			f->pub_dup_total = f->dup_total;
 			f->pub_tear_total = f->tear_total;
+			f->pub_tear_pre_ok = f->analyzer.tear_pre_ok();
+			f->pub_tear_pre_rej = f->analyzer.tear_pre_rej();
 			f->pub_measured = true;
 			f->pub_chg = changed_ratio;
 			const double elapsed_s =
@@ -1322,12 +1356,16 @@ static void nrg_fa_analysis_worker(struct nrg_fa_filter *f)
 			blog(LOG_INFO,
 			     "[nrg-framerate] fps=%.2f (win new=%llu dup=%llu tear=%llu) | "
 			     "ft=%.2fms | session new=%llu dup=%llu tear=%llu | chg=%.3f%% "
-			     "band=%.3f gap=%.3f | proc=%.3fms | ema=%.2f | ierr=%.3f ifrac=%.3f",
+			     "band=%.3f gap=%.3f | proc=%.3fms | ema=%.2f | ierr=%.3f ifrac=%.3f"
+			     " | tear cascade pre_ok=%llu pre_rej=%llu full=%llu",
 			     win_fps, (unsigned long long)f->window_new, (unsigned long long)f->window_dup,
 			     (unsigned long long)f->window_tears, f->last_frametime_ms,
 			     (unsigned long long)f->new_total, (unsigned long long)f->dup_total,
 			     (unsigned long long)f->tear_total, changed_ratio * 100.0, band_frac, tear_gap, proc_avg_ms,
-			     f->ema_fps, f->interp_err_avg, f->interp_frac_avg);
+			     f->ema_fps, f->interp_err_avg, f->interp_frac_avg,
+			     (unsigned long long)f->analyzer.tear_pre_ok(),
+			     (unsigned long long)f->analyzer.tear_pre_rej(),
+			     (unsigned long long)f->analyzer.tear_full_hits());
 			f->window_start_ns = ts;
 			f->window_new = 0;
 			f->window_dup = 0;
@@ -1579,7 +1617,7 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs)
 	/* ---- text surface (corner stats: FPS / ms / chg / counts) ----
      * Repainted at its own rate (stats_fps), independent of the graphs. */
 	if (with_text) {
-		char l1[64], l2[64], l3[64], l4[64];
+		char l1[64], l2[64], l3[64], l4[96], l5[64];
 		if (measured) {
 			/* The main FPS readout shows the 1 s window rate (win_fps),
 			 * NOT the EMA: the EMA converges too slowly for consoles with
@@ -1589,13 +1627,15 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs)
 			std::snprintf(l1, sizeof(l1), "FPS %.2f", wfps > 0.0 ? wfps : fps);
 			std::snprintf(l2, sizeof(l2), "%.2f ms", ft);
 			std::snprintf(l3, sizeof(l3), "chg %.2f%%", chg * 100.0);
-			std::snprintf(l4, sizeof(l4), "new %llu | dup %llu | tear %llu", (unsigned long long)nt,
-				      (unsigned long long)dt, (unsigned long long)tt);
+			std::snprintf(l4, sizeof(l4), "new %llu | dup %llu",
+				      (unsigned long long)nt, (unsigned long long)dt);
+			std::snprintf(l5, sizeof(l5), "tear %llu", (unsigned long long)tt);
 		} else {
 			std::snprintf(l1, sizeof(l1), "FPS --");
 			std::snprintf(l2, sizeof(l2), "--");
 			std::snprintf(l3, sizeof(l3), "chg --");
 			std::snprintf(l4, sizeof(l4), "measuring...");
+			std::snprintf(l5, sizeof(l5), "tear --");
 		}
 
 		/* assemble the visible lines (l1/FPS is always shown) */
@@ -1607,6 +1647,8 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs)
 			lines.push_back(l3);
 		if (f->show_newdup)
 			lines.push_back(l4);
+		if (f->show_tear)
+			lines.push_back(l5);
 		const int nlines = (int)lines.size();
 
 		const int line_h = fm.height();
@@ -1616,8 +1658,19 @@ static void nrg_fa_repaint(nrg_fa_filter *f, bool with_text, bool with_graphs)
 
 		const int w = text_w + pad * 2;
 		const int h = line_h * nlines + pad * 2;
+		/* Round the surface width up to a 256 px grid: the counter lines
+         * (new/dup/tear totals) keep growing, so the width changes
+         * whenever a counter gains a digit. Without rounding,
+         * surface_upload would destroy+recreate the GPU texture on the
+         * render thread dozens of times per second and stall the 4K
+         * pipeline (preview 60 -> 30 fps). The texture is a bit wider
+         * than the text; the extra pixels are transparent and
+         * invisible, and the TL anchor (position 0) draws from the
+         * left edge so the layout is unchanged. */
+		const int w_tex = ((std::max(w, 1) + 255) / 256) * 256;
+		const int h_tex = std::max(h, 1);
 
-		QImage img(std::max(w, 1), std::max(h, 1), QImage::Format_RGBA8888);
+		QImage img(w_tex, h_tex, QImage::Format_RGBA8888);
 		img.fill(Qt::transparent);
 
 		QPainter painter(&img);
@@ -1723,11 +1776,11 @@ static void nrg_fa_video_render(void *data, gs_effect_t *effect)
 	auto *f = (nrg_fa_filter *)data;
 	(void)effect;
 
-	obs_source_skip_video_filter(f->context);
 	if (f->bypass_render) {
 		/* Debug: pure pass-through. The full 4K texrender+blit pass per
          * frame is the heaviest GPU work this filter does; skipping it
          * isolates CPU analysis cost (filter_video) from GPU render cost. */
+		obs_source_skip_video_filter(f->context);
 		return;
 	}
 	/* ALLOW direct rendering: this filter only composites an overlay on
@@ -1735,9 +1788,17 @@ static void nrg_fa_video_render(void *data, gs_effect_t *effect)
      * be drawn straight into the current render target. OBS falls back to
      * an intermediate texrender automatically when the pipeline requires
      * it (e.g. async sources). This removes a full 4K texture pass per
-     * frame that was causing preview/recording stutter. */
-	if (!obs_source_process_filter_begin(f->context, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING))
+     * frame that was causing preview/recording stutter.
+     *
+     * NOTE: do NOT call obs_source_skip_video_filter() on the normal
+     * path. skip_video_filter renders the source directly into the
+     * current target; calling it and then process_filter_begin/tech_end
+     * (which renders the source again via render_filter_bypass) draws
+     * every 4K frame TWICE and halves the preview fps (60 -> 30). */
+	if (!obs_source_process_filter_begin(f->context, GS_RGBA, OBS_ALLOW_DIRECT_RENDERING)) {
+		obs_source_skip_video_filter(f->context);
 		return;
+	}
 
 	gs_effect_t *def = f->draw_effect;
 	if (!def) {

@@ -5,6 +5,117 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.21] — 2026-12-16
+
+### Changed
+
+- **Tear counters split into their own line with its own toggle** — the
+  combined "new | dup | tear | cascade ok rej" line kept resizing the
+  text surface (fast-growing cascade counters), so it is now split:
+  line 3 is "new | dup" (option renamed to "Show 'new frames /
+  duplicate frames' line") and line 4 is a standalone "tear" counter
+  (new option "Show tearing counter line"). Both are independently
+  switchable, so the heavy cascade counters are no longer drawn at all.
+
+## [0.9.20] — 2026-12-16
+
+### Added
+
+- **New "PS1" signal preset** (sensitivity 0.005, pixel threshold 4,
+  sampling step 8, field pairing off, interp detect off) — tuned for
+  240p composite/SCART, between the Xbox analog noise floor (0.01) and
+  the clean Modern signal (0.0005).
+
+## [0.9.19] — 2026-12-16
+
+### Changed
+
+- **Retro / PS3 preset now ships the Dreamcast profile values**
+  (sensitivity 0.02, pixel threshold 4, sampling step 8, field pairing
+  off, interp detect off) — requested by the user, verified against the
+  Dreamcast values. The old 0.0002 / px 40 / step 3 values remain
+  available as Retro / dark scenes. The preset matcher keeps PS3 vs
+  Dreamcast apart by the last pick (both share the same values now),
+  the same sticky rule already used for Modern vs PS2.
+
+## [0.9.18] — 2026-12-16
+
+### Fixed
+
+- **Preview stutter with the tear counter line (60 -> 30 fps) fixed** —
+  the "new | dup | tear | cascade ok X rej Y" line is ~60 chars wide and
+  its counters (pre_ok/pre_rej) grow by thousands per second, so the
+  text surface width changed whenever a counter gained a digit. Each
+  width change made surface_upload destroy+recreate the GPU texture on
+  the render thread — dozens of times per second at stats_fps=30 —
+  stalling the 4K pipeline. The text surface width is now rounded up to
+  a 256 px grid, so counter digit changes no longer resize the texture
+  (the extra pixels are transparent; the TL anchor keeps the layout
+  identical).
+
+## [0.9.17] — 2026-12-16
+
+### Fixed
+
+- **Preview stutter (60 -> 30 fps) root cause found and fixed** — the
+  filter's video_render called `obs_source_skip_video_filter()` and then
+  `obs_source_process_filter_begin/tech_end()` in the same pass.
+  `skip_video_filter` renders the source directly into the current
+  target, and `tech_end` (bypass path, `render_filter_bypass`) renders it
+  AGAIN through the Draw effect — every 4K frame was drawn twice per
+  filter pass, halving the preview rate whenever the overlay was
+  visible. The skip is now only used on the debug bypass path and when
+  `process_filter_begin` fails (the pattern the resolution analyzer
+  already used). Tear analysis was never the cause.
+
+## [0.9.16] — 2026-12-16
+
+### Changed
+
+- **Tear analysis decoupled from the prefilter** — real-footage
+  measurement showed the 3-line prefilter fires on nearly every frame of
+  a moving scene (11346 false alarms vs 194 confirmed tears at 4%
+  sensitivity), so gating the full pass on it ran the expensive
+  analysis constantly and stalled the preview. The prefilter is now
+  diagnostic only; the full motion-compensated pass runs on every 4th
+  frame (a tear persists across many frames, so sampling loses no
+  detections while cutting CPU ~4x).
+
+## [0.9.15] — 2026-12-16
+
+### Changed
+
+- **Tear cascade now gates the expensive pass** — the full
+  motion-compensated tear analysis only runs when the 3-line prefilter
+  history insists (>= 2 of the last 5 frames). On a real 4K session the
+  full pass never found a tear the prefilter missed (full == pre_ok),
+  so the gate keeps the preview smooth without losing detections.
+  Prefilter sensitivity raised 1% -> 4%: at 1% it fired 576 times
+  against 40 confirmed tears (93% false alarms) on a moving scene.
+
+## [0.9.14] — 2026-12-16
+
+### Changed
+
+- The corner counters line now also shows the tear-cascade agreement
+  (`cascade ok / rej`): how often the cheap 3-line prefilter agreed with
+  the full motion-compensated pass (ok) and how often it was vetoed
+  (rej). Lets you watch the prefilter's fidelity live instead of only
+  in the log.
+
+## [0.9.13] — 2026-12-16
+
+### Added
+
+- **Tear detection cascade (hybrid with the 3-line method)** — the
+  existing motion-compensated tear pass is now paired with a cheap
+  3-row prefilter (top / middle / bottom sampled rows, 5-frame
+  majority history, idea from ZMASLO's obs-fps-analyzer). The full
+  pass stays the authoritative verdict; the prefilter's agreement is
+  tracked in the log (`tear cascade pre_ok / pre_rej / full`), so we
+  can measure whether the cheap gate is a faithful proxy and later
+  use it to skip the expensive pass on frames where nothing moves.
+
 ## [0.9.12] — 2026-12-13
 
 ### Added
